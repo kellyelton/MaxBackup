@@ -56,7 +56,8 @@ internal static class BackupFileScanner
                 string[] lines;
                 try { lines = File.ReadAllLines(path); }
                 catch (FileNotFoundException) { return rules = ancestorRules; }
-                catch (DirectoryNotFoundException) when (!Directory.Exists(FullName)) { return rules = ancestorRules; }
+                // Windows can report a dangling junction as an existing directory.
+                catch (DirectoryNotFoundException) { return rules = ancestorRules; }
                 var combined = new List<IgnoreRule>(ancestorRules);
                 for (var i = 0; i < lines.Length; i++)
                 {
@@ -83,7 +84,7 @@ internal static class BackupFileScanner
             var active = Rules;
             FileSystemInfo[] entries;
             try { entries = directory.GetFileSystemInfos(); }
-            catch (DirectoryNotFoundException) when (!Directory.Exists(FullName)) { yield break; }
+            catch (DirectoryNotFoundException) { yield break; }
             foreach (var entry in entries)
             {
                 if (active.Any(rule => rule.Matches(entry))) continue;
