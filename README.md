@@ -155,6 +155,8 @@ file itself is eligible for backup unless excluded. An invalid or unreadable
 ignore file stops transfers for that job pass and logs the cause. Previously
 backed-up files remain in the destination when you add an exclusion.
 
+A missing directory or dangling directory junction is skipped during the scan.
+
 ## CLI Reference
 
 ### Managing Jobs

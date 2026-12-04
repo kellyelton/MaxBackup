@@ -75,6 +75,26 @@ public sealed class BackupFileScannerTests : IDisposable
     }
 
     [Fact]
+    public void DanglingJunctionDoesNotPreventBackingUpSiblingFiles()
+    {
+        var target = Directory.CreateDirectory(Path.Combine(root, "target"));
+        var link = Path.Combine(root, "junction");
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Arguments = $"/d /c mklink /J \"{link}\" \"{target.FullName}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true
+        })!;
+        Assert.True(process.WaitForExit(5000));
+        Assert.Equal(0, process.ExitCode);
+        target.Delete();
+        Write("keep.txt");
+        try { Assert.Equal(["keep.txt"], Scan()); }
+        finally { Directory.Delete(link); }
+    }
+
+    [Fact]
     public void MissingDirectoryPreservesExistingMatcherEmptyResult()
     {
         var source = Path.Combine(root, "removed");
