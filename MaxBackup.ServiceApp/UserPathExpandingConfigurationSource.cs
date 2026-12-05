@@ -54,7 +54,7 @@ public class UserPathExpandingConfigurationProvider : ConfigurationProvider
             json = UserPathResolver.ExpandUserPath(json, _userProfilePath, isJsonContent: true);
 
             // Parse JSON into configuration dictionary
-            var jsonDoc = JsonDocument.Parse(json);
+            using var jsonDoc = JsonDocument.Parse(json);
             var data = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             ParseJsonElement("", jsonDoc.RootElement, data);
             Data = data;
@@ -72,6 +72,15 @@ public class UserPathExpandingConfigurationProvider : ConfigurationProvider
 
     private void ParseJsonElement(string prefix, JsonElement element, Dictionary<string, string?> data)
     {
+        if (prefix.StartsWith("Backup:Jobs:", StringComparison.OrdinalIgnoreCase) &&
+            prefix.EndsWith($":{nameof(BackupJobConfig.SmbCredentialId)}", StringComparison.OrdinalIgnoreCase) &&
+            element.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+        {
+            // Preserve a malformed link as invalid so the job cannot fall back to implicit access.
+            data[prefix] = string.Empty;
+            return;
+        }
+
         switch (element.ValueKind)
         {
             case JsonValueKind.Object:

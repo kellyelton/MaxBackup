@@ -168,6 +168,35 @@ A missing directory or dangling directory junction is skipped during the scan.
 | `max jobs modify <name> --source <path>` | Change a job's settings |
 | `max jobs delete <name>` | Remove a backup job |
 
+### Password-protected SMB destinations
+
+Use a direct UNC share and a NAS account with permission to create, read, rename and delete backup files. From an interactive console, register the credential with the running MaxBackup service and test an existing destination directory.
+
+```powershell
+max smb add '\\nas\backups' 'NAS\backup-user' --id nightly-nas
+max smb test nightly-nas '\\nas\backups'
+max jobs modify 'My Documents' --destination '\\nas\backups\documents' --smb-credential-id nightly-nas
+```
+
+`max smb add` and `max smb rotate` prompt for the password without echoing it. Omit `--id` to generate a 12-character ID. Named IDs are case-insensitive and use 1 to 64 ASCII letters, digits, hyphens, underscores or dots, starting with a letter or digit. The service protects the password with Windows DPAPI under its own account. The job configuration contains the ID in `SmbCredentialId`. A credential applies to its registered host and share, including subdirectories.
+
+| Command | Description |
+|---------|-------------|
+| `max smb --help` | View SMB command options |
+| `max smb test <id> <destination>` | Have the service write, read and delete a probe file in an existing directory |
+| `max smb rotate <id> <account>` | Update the saved NAS account and password |
+| `max smb remove <id>` | Delete a saved credential. Jobs using the ID report a missing credential |
+| `max jobs create <name> <source> <destination> --smb-credential-id <id>` | Create a job with authenticated SMB access |
+| `max jobs list` | Inspect the SMB credential IDs linked to jobs |
+
+To return a job to its previous destination, set that destination and unlink the credential in the same command.
+
+```powershell
+max jobs modify 'My Documents' --destination 'D:\Backups\Documents' --clear-smb-credential
+```
+
+The unlink applies to that job. Remove the saved credential when you are finished using it in all jobs.
+
 ### Registration
 
 | Command | Description |

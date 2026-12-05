@@ -7,6 +7,7 @@ public class UserWorkerManager : BackgroundService
     private readonly ILogger<UserWorkerManager> _logger;
     private readonly ServiceConfigManager _configManager;
     private readonly ILoggerFactory _loggerFactory;
+    private readonly SmbCredentialService _smbCredentials;
     private readonly Dictionary<string, UserBackupWorker> _workers = new();
     private readonly SemaphoreSlim _workerLock = new(1, 1);
     private ServiceConfig _config = new();
@@ -14,10 +15,12 @@ public class UserWorkerManager : BackgroundService
     public UserWorkerManager(
         ILogger<UserWorkerManager> logger,
         ServiceConfigManager configManager,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        SmbCredentialService smbCredentials)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _configManager = configManager ?? throw new ArgumentNullException(nameof(configManager));
+        _smbCredentials = smbCredentials;
         _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
     }
 
@@ -115,7 +118,8 @@ public class UserWorkerManager : BackgroundService
         var worker = new UserBackupWorker(
             registration,
             userProfilePath,
-            _loggerFactory);
+            _loggerFactory,
+            _smbCredentials);
 
         try
         {

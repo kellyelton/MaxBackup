@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using MaxBackup.ServiceApp.Providers;
+using MaxBackup.Shared;
 
 namespace MaxBackup.ServiceApp;
 
@@ -8,13 +9,28 @@ public static class BackupExecutor
     /// <summary>
     /// Runs a backup job, routing to cloud or local storage based on Provider configuration.
     /// </summary>
-    public static async Task RunBackupJobAsync(
+    public static Task RunBackupJobAsync(
         BackupJobConfig config,
         string userProfilePath,
         StorageProviderFactory? providerFactory,
         ILogger? logger,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken) =>
+        RunBackupJobAsync(config, userProfilePath, providerFactory, logger, stoppingToken, null);
+
+    internal static async Task RunBackupJobAsync(
+        BackupJobConfig config,
+        string userProfilePath,
+        StorageProviderFactory? providerFactory,
+        ILogger? logger,
+        CancellationToken stoppingToken,
+        SmbCredentialService? smbCredentials)
     {
+        if (config.SmbCredentialId != null)
+        {
+            await RunAuthenticatedBackupAsync(config, userProfilePath, logger, stoppingToken, smbCredentials);
+            return;
+        }
+
         // If provider is specified, use cloud backup
         if (!string.IsNullOrEmpty(config.Provider))
         {
@@ -50,7 +66,9 @@ public static class BackupExecutor
         ILogger? logger,
         CancellationToken stoppingToken)
     {
-        return RunLocalBackupJobAsync(config, userProfilePath, logger, stoppingToken);
+        return config.SmbCredentialId == null
+            ? RunLocalBackupJobAsync(config, userProfilePath, logger, stoppingToken)
+            : RunAuthenticatedBackupAsync(config, userProfilePath, logger, stoppingToken, null);
     }
 
     /// <summary>
@@ -289,11 +307,60 @@ public static class BackupExecutor
         };
     }
 
+    private static async Task RunAuthenticatedBackupAsync(
+        BackupJobConfig config,
+        string userProfilePath,
+        ILogger? logger,
+        CancellationToken stoppingToken,
+        SmbCredentialService? smbCredentials)
+    {
+        try
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            var destination = UserPathResolver.ExpandUserPath(config.Destination, userProfilePath);
+            if (!string.IsNullOrEmpty(config.Provider) || !SmbPath.TryGetShareRoot(destination, out _))
+                throw new SmbCredentialException("An SMB credential requires a UNC destination and cannot be used with a cloud provider.");
+
+            if (smbCredentials == null)
+                throw new SmbCredentialException("The service credential store is unavailable.");
+
+            using var session = await Task.Run(
+                () => smbCredentials.Connect(config.SmbCredentialId, destination), stoppingToken);
+            await RunLocalBackupJobAsync(config, userProfilePath, logger, stoppingToken, session, destination);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (SmbCredentialException ex)
+        {
+            logger?.LogError("SMB backup job {Job} failed: {Reason}", config.Name, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogError("SMB backup job {Job} failed (error 0x{Error:X8}). Check the destination and NAS account permissions.",
+                config.Name, ex.HResult);
+        }
+    }
+
+    private static T ReadDestination<T>(ISmbSession? session, Func<T> operation) =>
+        session == null ? operation() : session.Run(operation);
+
+    private static void WriteDestination(ISmbSession? session, Action operation)
+    {
+        if (session == null)
+            operation();
+        else
+            session.Run(operation);
+    }
+
     private static async Task RunLocalBackupJobAsync(
         BackupJobConfig config,
         string userProfilePath,
         ILogger? logger,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken,
+        ISmbSession? session = null,
+        string? authenticatedDestination = null)
     {
         stoppingToken.ThrowIfCancellationRequested();
 
@@ -303,7 +370,7 @@ public static class BackupExecutor
 
             // Expand paths using user profile
             var source = UserPathResolver.ExpandUserPath(config.Source, userProfilePath);
-            var destination = UserPathResolver.ExpandUserPath(config.Destination, userProfilePath);
+            var destination = authenticatedDestination ?? UserPathResolver.ExpandUserPath(config.Destination, userProfilePath);
 
             if (!Directory.Exists(source))
             {
@@ -311,15 +378,15 @@ public static class BackupExecutor
                 return;
             }
 
-            if (!Directory.Exists(destination))
+            if (!ReadDestination(session, () => Directory.Exists(destination)))
             {
                 logger?.LogInformation("Creating destination path {destination} for config {config}", destination, config.Name);
 
                 try
                 {
-                    Directory.CreateDirectory(destination);
+                    WriteDestination(session, () => Directory.CreateDirectory(destination));
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (session == null)
                 {
                     logger?.LogError(ex, "Could not create destination path {destination} for config {config}", destination, config.Name);
                     return;
@@ -406,7 +473,7 @@ public static class BackupExecutor
 
             var sourcesArray = sources.ToArray();
 
-            await Task.Run(() => BackupFiles(sourcesArray, source, destination, logger, stoppingToken), stoppingToken);
+            await Task.Run(() => BackupFiles(sourcesArray, source, destination, logger, stoppingToken, session), stoppingToken);
         }
     }
 
@@ -415,7 +482,8 @@ public static class BackupExecutor
         string sourceRoot,
         string destinationRoot,
         ILogger? logger,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken,
+        ISmbSession? session)
     {
         logger?.LogInformation("Backing up {fileCount} files in {sourceRoot} to {destinationRoot}", sources.Length, sourceRoot, destinationRoot);
 
@@ -461,10 +529,11 @@ public static class BackupExecutor
             {
                 if (dir == null) throw new InvalidOperationException("Parent directory returned null");
 
-                if (!Directory.Exists(dir))
+                WriteDestination(session, () =>
                 {
-                    Directory.CreateDirectory(dir);
-                }
+                    if (!Directory.Exists(dir))
+                        Directory.CreateDirectory(dir);
+                });
             }
             catch (Exception ex)
             {
@@ -475,39 +544,36 @@ public static class BackupExecutor
 
             try
             {
-                if (File.Exists(destination))
+                var destWriteDate = ReadDestination(session, () => GetDestinationWriteTime(destination));
+                if (destWriteDate.HasValue && File.GetLastWriteTimeUtc(source) == destWriteDate)
                 {
-                    var fi = new FileInfo(destination);
-                    fi.Attributes &= ~FileAttributes.Hidden;
-                    fi.Attributes &= ~FileAttributes.ReadOnly;
+                    logger?.LogDebug("Destination file already up to date. Skipping. {file}", destination);
+                    upToDateCount++;
+                    continue;
+                }
 
-                    var sourceWriteDate = File.GetLastWriteTimeUtc(source);
-                    var destWriteDate = fi.LastWriteTimeUtc;
-
-                    if (sourceWriteDate == destWriteDate)
-                    {
-                        logger?.LogDebug("Destination file already up to date. Skipping. {file}", destination);
-                        upToDateCount++;
-                        continue;
-                    }
+                if (session != null)
+                {
+                    backupByteCount += SmbFileCopy.Copy(source, destination, session, stoppingToken);
+                    backupCount++;
+                    continue;
                 }
 
                 File.Copy(source, destination, true);
-
                 backupCount++;
-
-                {
-                    var fi = new FileInfo(destination);
-                    backupByteCount += fi.Length;
-                }
+                backupByteCount += new FileInfo(destination).Length;
             }
-            catch (FileNotFoundException ex)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (FileNotFoundException ex) when (session == null)
             {
                 logger?.LogDebug(ex, "File not found {file}", source);
                 missingCount++;
                 continue;
             }
-            catch (DirectoryNotFoundException ex)
+            catch (DirectoryNotFoundException ex) when (session == null)
             {
                 logger?.LogDebug(ex, ex.Message);
                 missingCount++;
@@ -592,11 +658,25 @@ public static class BackupExecutor
 
         if (errorCount > 0)
         {
-            logger?.LogWarning("Skipped {errorCount}/{totalCount} due to errors", errorCount, sources.Length);
+            if (session != null)
+                logger?.LogError("SMB backup had errors on {errorCount}/{totalCount} files", errorCount, sources.Length);
+            else
+                logger?.LogWarning("Skipped {errorCount}/{totalCount} due to errors", errorCount, sources.Length);
         }
         if (missingCount > 0)
         {
             logger?.LogWarning("Skipped {missingCount}/{totalCount} that disappeared during the backup", missingCount, sources.Length);
         }
+    }
+
+    private static DateTime? GetDestinationWriteTime(string destination)
+    {
+        if (!File.Exists(destination))
+            return null;
+
+        var file = new FileInfo(destination);
+        file.Attributes &= ~FileAttributes.Hidden;
+        file.Attributes &= ~FileAttributes.ReadOnly;
+        return file.LastWriteTimeUtc;
     }
 }

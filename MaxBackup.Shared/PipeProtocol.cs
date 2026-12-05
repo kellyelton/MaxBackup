@@ -127,6 +127,8 @@ public class PipeRequest
     public required string Action { get; set; } // Register, Unregister, Status
     public required string Sid { get; set; }
     public string? ConfigPath { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public SmbRequest? Smb { get; set; }
 }
 
 /// <summary>
@@ -152,4 +154,21 @@ public class ValidationError
     public string? Job { get; set; }
     public required string Field { get; set; }
     public required string Error { get; set; }
+}
+
+public static class SmbActions
+{
+    public const string Add = "SMB_ADD";
+    public const string Rotate = "SMB_ROTATE";
+    public const string Remove = "SMB_REMOVE";
+    public const string Test = "SMB_TEST";
+    public const string Validate = "SMB_VALIDATE";
+}
+
+public sealed class SmbRequest
+{
+    public string? Id { get; set; }
+    public string? Path { get; set; }
+    public string? Account { get; set; }
+    public string? Password { get; set; }
 }

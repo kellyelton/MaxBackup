@@ -23,6 +23,7 @@ IHost host = Host.CreateDefaultBuilder(args)
     .ConfigureServices(services => {
         // Register service-level components
         services.AddSingleton<ServiceConfigManager>();
+        services.AddSingleton<SmbCredentialService>();
         services.AddSingleton<UserWorkerManager>();
         services.AddHostedService(sp => sp.GetRequiredService<UserWorkerManager>());
         services.AddHostedService<PipeServer>();

@@ -25,6 +25,8 @@ namespace MaxBackup.ServiceApp
         /// </summary>
         public string? Provider { get; set; }
 
+        public string? SmbCredentialId { get; set; }
+
         public IReadOnlyDictionary<string, object> GetScope() {
             return new Dictionary<string, object> {
                 ["Name"] = Name,
