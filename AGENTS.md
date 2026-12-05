@@ -146,6 +146,8 @@ gh release list --limit 3
 
 Tasks are tracked in `docs/tasks.md` with individual task files in `docs/tasks/`.
 
+Read `docs/decisions.md` before planning or changing a feature. It records Kelly's confirmed choices and why. If evidence conflicts with a decision, document the conflict and alternatives before changing scope; do not silently replace a confirmed decision with an implementation preference.
+
 ### Task Backlog Structure
 
 ```

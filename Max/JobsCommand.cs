@@ -1,6 +1,9 @@
 using System;
 using System.CommandLine;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using Max;
+using MaxBackup.Shared;
 using Spectre.Console;
 
 namespace max
@@ -8,11 +11,15 @@ namespace max
     public sealed class JobsCommand : Command
     {
         public JobsCommand(Option<string> config_path, Option<bool> verbose)
+            : this(config_path, verbose, SmbCommand.RequestAsync) { }
+
+        internal JobsCommand(
+            Option<string> config_path, Option<bool> verbose, Func<string, SmbRequest, Task<PipeResponse>> smbRequestAsync)
             : base("jobs", "Manage backup jobs")
         {
             Subcommands.Add(new ListCommand(config_path, verbose));
-            Subcommands.Add(new CreateCommand(config_path, verbose));
-            Subcommands.Add(new ModifyCommand(config_path, verbose));
+            Subcommands.Add(new CreateCommand(config_path, verbose, smbRequestAsync));
+            Subcommands.Add(new ModifyCommand(config_path, verbose, smbRequestAsync));
             Subcommands.Add(new DeleteCommand(config_path, verbose));
         }
 
@@ -29,7 +36,7 @@ namespace max
         private static Config? LoadConfig(string config_file_path)
         {
             if (!File.Exists(config_file_path)) return null;
-            var json_options = new JsonSerializerOptions { PropertyNameCaseInsensitive = false };
+            var json_options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
             return JsonSerializer.Deserialize<Config>(File.ReadAllText(config_file_path), json_options);
         }
 
@@ -59,9 +66,12 @@ namespace max
                         .AddColumn(new TableColumn("Name").Centered())
                         .AddColumn(new TableColumn("Source").Centered())
                         .AddColumn(new TableColumn("Destination").Centered())
-                        .AddColumn(new TableColumn("Provider").Centered());
+                        .AddColumn(new TableColumn("Provider").Centered())
+                        .AddColumn(new TableColumn("SMB credential ID").Centered());
                     foreach (var job in config.Backup.Jobs)
-                        table.AddRow(job.Name, job.Source, job.Destination, job.Provider ?? "[dim]local[/]");
+                        table.AddRow(Markup.Escape(job.Name), Markup.Escape(job.Source), Markup.Escape(job.Destination),
+                            job.Provider == null ? "[dim]local[/]" : Markup.Escape(job.Provider),
+                            Markup.Escape(job.SmbCredentialId ?? ""));
                     AnsiConsole.Write(table);
                     return 0;
                 });
@@ -70,6 +80,10 @@ namespace max
 
         public class CreateCommand : Command
         {
+            private readonly Option<string?> _smbCredentialOpt = new("--smb-credential-id")
+            {
+                Description = "Saved SMB credential ID for the destination share"
+            };
             private readonly Argument<string> _nameArg = new("name") { Description = "Job name" };
             private readonly Argument<string> _sourceArg = new("source") { Description = "Source path" };
             private readonly Argument<string> _destArg = new("destination") { Description = "Destination path (local path or relative path if --provider is set)" };
@@ -78,6 +92,10 @@ namespace max
             private readonly Option<string?> _providerOpt;
 
             public CreateCommand(Option<string> config_path, Option<bool> verbose)
+                : this(config_path, verbose, SmbCommand.RequestAsync) { }
+
+            internal CreateCommand(
+                Option<string> config_path, Option<bool> verbose, Func<string, SmbRequest, Task<PipeResponse>> smbRequestAsync)
                 : base("create", "Create a new backup job")
             {
                 _includeOpt = new Option<string[]>("--include") 
@@ -102,7 +120,9 @@ namespace max
                 Options.Add(_excludeOpt);
                 Options.Add(_providerOpt);
 
-                this.SetAction(parseResult =>
+                Options.Add(_smbCredentialOpt);
+
+                this.SetAction(async (parseResult, _) =>
                 {
                     var name = parseResult.GetValue(_nameArg)!;
                     var source = parseResult.GetValue(_sourceArg)!;
@@ -127,8 +147,12 @@ namespace max
                         return 1;
                     }
                     
+                    var credentialId = parseResult.GetValue(_smbCredentialOpt);
+                    if (credentialId != null && !await SmbCommand.ValidateLinkAsync(credentialId, destination, provider, smbRequestAsync))
+                        return 1;
+
                     var jobs = config.Backup.Jobs.ToList();
-                    jobs.Add(new Job(name, source, destination, include, exclude, provider));
+                    jobs.Add(new Job(name, source, destination, include, exclude, provider, credentialId));
                     config = config with { Backup = config.Backup with { Jobs = jobs.ToArray() } };
                     SaveConfig(config_file_path, config);
                     
@@ -147,6 +171,14 @@ namespace max
 
         public class ModifyCommand : Command
         {
+            private readonly Option<string?> _smbCredentialOpt = new("--smb-credential-id")
+            {
+                Description = "Saved SMB credential ID for the destination share"
+            };
+            private readonly Option<bool> _clearSmbCredentialOpt = new("--clear-smb-credential")
+            {
+                Description = "Unlink the SMB credential from this job"
+            };
             private readonly Argument<string> _nameArg = new("name") { Description = "Job name" };
             private readonly Option<string?> _sourceOpt;
             private readonly Option<string?> _destOpt;
@@ -154,6 +186,10 @@ namespace max
             private readonly Option<string[]> _excludeOpt;
 
             public ModifyCommand(Option<string> config_path, Option<bool> verbose)
+                : this(config_path, verbose, SmbCommand.RequestAsync) { }
+
+            internal ModifyCommand(
+                Option<string> config_path, Option<bool> verbose, Func<string, SmbRequest, Task<PipeResponse>> smbRequestAsync)
                 : base("modify", "Modify an existing backup job")
             {
                 _sourceOpt = new Option<string?>("--source") { Description = "New source path" };
@@ -175,7 +211,10 @@ namespace max
                 Options.Add(_includeOpt);
                 Options.Add(_excludeOpt);
 
-                this.SetAction(parseResult =>
+                Options.Add(_smbCredentialOpt);
+                Options.Add(_clearSmbCredentialOpt);
+
+                this.SetAction(async (parseResult, _) =>
                 {
                     var name = parseResult.GetValue(_nameArg)!;
                     var source = parseResult.GetValue(_sourceOpt);
@@ -197,12 +236,28 @@ namespace max
                         return 1;
                     }
                     var job = jobs[idx];
+                    var requestedId = parseResult.GetValue(_smbCredentialOpt);
+                    var clearCredential = parseResult.GetValue(_clearSmbCredentialOpt);
+                    if (clearCredential && requestedId != null)
+                    {
+                        Console.Error.WriteLine("Cannot use both --smb-credential-id and --clear-smb-credential.");
+                        return 1;
+                    }
+
+                    var credentialId = clearCredential ? null : requestedId ?? job.SmbCredentialId;
+                    var effectiveDestination = destination ?? job.Destination;
+                    if (credentialId != null && (requestedId != null || destination != null) &&
+                        !await SmbCommand.ValidateLinkAsync(credentialId, effectiveDestination, job.Provider, smbRequestAsync))
+                        return 1;
+
                     jobs[idx] = new Job(
                         name,
                         source ?? job.Source,
-                        destination ?? job.Destination,
+                        effectiveDestination,
                         (include.Length > 0 ? include : job.Include ?? Array.Empty<string>()),
-                        (exclude.Length > 0 ? exclude : job.Exclude ?? Array.Empty<string>())
+                        (exclude.Length > 0 ? exclude : job.Exclude ?? Array.Empty<string>()),
+                        job.Provider,
+                        credentialId
                     );
                     config = config with { Backup = config.Backup with { Jobs = jobs.ToArray() } };
                     SaveConfig(config_file_path, config);
@@ -269,7 +324,8 @@ namespace max
         string Destination, 
         string[] Include, 
         string[] Exclude,
-        string? Provider = null);
+        string? Provider = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SmbCredentialId = null);
     
     // Provider configuration types for JSON serialization
     [System.Text.Json.Serialization.JsonPolymorphic(TypeDiscriminatorPropertyName = "Type")]

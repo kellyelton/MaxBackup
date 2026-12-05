@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text.Json;
 using MaxBackup.Shared;
 
 namespace MaxBackup.ServiceApp;
@@ -10,15 +11,18 @@ public class PipeServer : BackgroundService
     private readonly ILogger<PipeServer> _logger;
     private readonly UserWorkerManager _workerManager;
     private readonly ServiceConfigManager _configManager;
+    private readonly SmbCredentialService _smbCredentials;
     private int _pipeTimeoutSeconds = 30;
 
     public PipeServer(
         ILogger<PipeServer> logger,
         UserWorkerManager workerManager,
-        ServiceConfigManager configManager)
+        ServiceConfigManager configManager,
+        SmbCredentialService smbCredentials)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _workerManager = workerManager ?? throw new ArgumentNullException(nameof(workerManager));
+        _smbCredentials = smbCredentials;
         _configManager = configManager ?? throw new ArgumentNullException(nameof(configManager));
     }
 
@@ -116,6 +120,14 @@ public class PipeServer : BackgroundService
                 return;
             }
 
+            var action = request.Action?.ToUpperInvariant();
+            if (action?.StartsWith("SMB_", StringComparison.Ordinal) == true)
+            {
+                var smbResponse = await _smbCredentials.HandleAsync(action, request.Smb, stoppingToken);
+                await PipeProtocol.WriteMessageAsync(pipeServer, smbResponse, _pipeTimeoutSeconds, stoppingToken);
+                return;
+            }
+
             _logger.LogInformation("Received {action} request from SID {sid}", request.Action, request.Sid);
 
             // Get username for logging
@@ -130,7 +142,7 @@ public class PipeServer : BackgroundService
 
             // Process request
             PipeResponse response;
-            switch (request.Action.ToUpperInvariant())
+            switch (action)
             {
                 case "REGISTER":
                     await SendInfoResponseAsync(pipeServer, "Validating configuration...", stoppingToken);
@@ -160,6 +172,11 @@ public class PipeServer : BackgroundService
                     await SendFinalResponseAsync(pipeServer, "Error", $"Unknown action: {request.Action}", stoppingToken);
                     break;
             }
+        }
+        catch (JsonException)
+        {
+            // Request bodies may contain a password. Never log malformed JSON.
+            await SendFinalResponseAsync(pipeServer, "Error", "Invalid request format", stoppingToken);
         }
         catch (TimeoutException ex)
         {

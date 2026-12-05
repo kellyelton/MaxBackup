@@ -1,0 +1,13 @@
+# Decisions
+
+Choices Kelly has confirmed for MaxBackup, with the reason. Append newer decisions rather than silently rewriting old ones; explicitly supersede an earlier decision if it changes. Keep implementation steps and test status in the [task backlog](tasks.md). Record proposed ideas as proposals, not as decisions Kelly made.
+
+## NAS backup credentials
+
+- **Keep the existing Windows service and jobs (2026-12-04).** Add NAS credentials as a per-job option for the existing LocalSystem service. No separate mode, service account change, dedicated host, or requirement to migrate existing registrations. Why: the goal is to add a NAS destination to the backups already running, not replace how MaxBackup operates.
+- **The NAS checks NAS access; do not add a MaxBackup user-permission system (2026-12-04).** The service gives the configured share the supplied NAS credentials, and the NAS decides whether that account may write there. This feature does not introduce job ownership checks, per-user service access restrictions, or admin-only use. Why: local service access and remote share access are different questions; changing the first is not required to add the second. Handling a password safely is part of this feature, but redesigning who may use MaxBackup is not.
+- **Register a password once and link jobs by ID (2026-12-04).** Store the secret separately from job JSON. Accept an optional user-chosen ID; otherwise print a generated 12-character ID. Reject duplicate IDs on add rather than silently replacing a credential. Why: named IDs are easy to recognize, generated IDs avoid forcing users to choose a name, and replacement must be deliberate because several jobs can use the same ID.
+- **Make linking and unlinking available in the existing CLI (2026-12-04).** Create or modify a job with a credential ID, view that ID in the job list, and clear the link without deleting the saved credential. Why: users should not need to hand-edit JSON to do what the job configuration supports. Unlinking one job must not affect another job that uses the credential.
+- **Allow the source and destination to use the same SMB server.** Do not reject a job merely because both paths are on one server. Why: the destination credential changes how MaxBackup connects to the destination, not which source locations a job may use. Test the two access paths separately in the same job.
+
+See the [implementation and acceptance plan](tasks/authenticated-smb-destinations.md). If implementation runs into a constraint that would change these decisions, record the constraint and alternatives for Kelly before changing course.

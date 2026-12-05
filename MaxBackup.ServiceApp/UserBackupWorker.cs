@@ -8,6 +8,7 @@ public class UserBackupWorker
     private readonly UserRegistration _registration;
     private readonly string _userProfilePath;
     private readonly ILoggerFactory _loggerFactory;
+    private readonly SmbCredentialService _smbCredentials;
     private readonly ILogger<UserBackupWorker> _logger;
     private IHost? _host;
     private CancellationTokenSource? _cts;
@@ -17,10 +18,12 @@ public class UserBackupWorker
     public UserBackupWorker(
         UserRegistration registration,
         string userProfilePath,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        SmbCredentialService smbCredentials)
     {
         _registration = registration ?? throw new ArgumentNullException(nameof(registration));
         _userProfilePath = userProfilePath ?? throw new ArgumentNullException(nameof(userProfilePath));
+        _smbCredentials = smbCredentials;
         _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
         _logger = loggerFactory.CreateLogger<UserBackupWorker>();
     }
@@ -60,6 +63,7 @@ public class UserBackupWorker
 
                 // Add the backup executor as a hosted service
                 services.AddSingleton(sp => userProfilePath);
+                services.AddSingleton(_smbCredentials);
                 services.AddHostedService<BackupExecutorService>();
             })
             .ConfigureLogging((context, logging) =>
@@ -178,6 +182,7 @@ internal class BackupExecutorService : BackgroundService
 {
     private readonly ILogger<BackupExecutorService> _logger;
     private readonly ILoggerFactory _loggerFactory;
+    private readonly SmbCredentialService _smbCredentials;
     private readonly IOptionsMonitor<BackupConfig> _backupConfigProvider;
     private readonly IOptionsMonitor<ServiceRootConfig> _rootConfigProvider;
     private readonly string _userProfilePath;
@@ -187,9 +192,11 @@ internal class BackupExecutorService : BackgroundService
         ILoggerFactory loggerFactory,
         IOptionsMonitor<BackupConfig> backupConfigProvider,
         IOptionsMonitor<ServiceRootConfig> rootConfigProvider,
-        string userProfilePath)
+        string userProfilePath,
+        SmbCredentialService smbCredentials)
     {
         _logger = logger;
+        _smbCredentials = smbCredentials;
         _loggerFactory = loggerFactory;
         _backupConfigProvider = backupConfigProvider;
         _rootConfigProvider = rootConfigProvider;
@@ -222,7 +229,8 @@ internal class BackupExecutorService : BackgroundService
                         _userProfilePath,
                         providerFactory,
                         _logger,
-                        stoppingToken);
+                        stoppingToken,
+                        _smbCredentials);
                 }
 
                 await Task.Delay(10000, stoppingToken);

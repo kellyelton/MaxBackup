@@ -6,6 +6,7 @@ Ordered list of tasks to complete. Check off tasks as they're completed.
 
 ## Current Tasks
 
+- [ ] [authenticated-smb-destinations](tasks/authenticated-smb-destinations.md) - Register NAS credentials and link them to existing jobs without changing normal backups
 - [ ] [reorder-release-deploy-steps](tasks/reorder-release-deploy-steps.md) - Move Chocolatey deploy before WinGet in release workflow
 
 ### Future Enhancements
