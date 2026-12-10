@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using MaxBackup.ServiceApp.Providers;
 using MaxBackup.Shared;
+using Microsoft.Extensions.FileSystemGlobbing;
 
 namespace MaxBackup.ServiceApp;
 
@@ -56,6 +57,11 @@ public static class BackupExecutor
             await RunLocalBackupJobAsync(config, userProfilePath, logger, stoppingToken);
         }
     }
+
+    private static IEnumerable<string> ScanSource(string source, Matcher matcher, BackupJobConfig config, ILogger? logger) =>
+        BackupFileScanner.Scan(source, matcher, path => logger?.LogWarning(
+            "Backup scan for job {Job} is incomplete. Skipped unreadable subtree {Path} (access denied).",
+            config.Name, path));
 
     /// <summary>
     /// Runs a backup job using local filesystem (original method signature for compatibility).
@@ -114,7 +120,7 @@ public static class BackupExecutor
             try
             {
                 sourceFiles = (await Task.Run(() =>
-                    BackupFileScanner.Scan(source, matcher), stoppingToken)).ToList();
+                    ScanSource(source, matcher, config, logger), stoppingToken)).ToList();
             }
             catch (Exception ex)
             {
@@ -401,7 +407,7 @@ public static class BackupExecutor
 
             using (stoppingToken.Register(() => tcs.TrySetCanceled(stoppingToken)))
             {
-                var matchTask = Task.Run(() => BackupFileScanner.Scan(source, matcher), stoppingToken);
+                var matchTask = Task.Run(() => ScanSource(source, matcher, config, logger), stoppingToken);
 
                 var completedTask = await Task.WhenAny(tcs.Task, matchTask);
 

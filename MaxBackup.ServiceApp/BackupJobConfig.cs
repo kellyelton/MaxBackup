@@ -33,8 +33,7 @@ namespace MaxBackup.ServiceApp
                 ["Source"] = Source,
                 ["Destination"] = Destination,
                 ["Include"] = Include,
-                ["Exclude"] = Exclude,
-                ["name"] = "asdf"
+                ["Exclude"] = Exclude
             };
         }
     }

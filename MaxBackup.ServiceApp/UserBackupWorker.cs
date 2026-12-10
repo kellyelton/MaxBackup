@@ -224,13 +224,26 @@ internal class BackupExecutorService : BackgroundService
                     if (stoppingToken.IsCancellationRequested)
                         break;
 
-                    await BackupExecutor.RunBackupJobAsync(
-                        job,
-                        _userProfilePath,
-                        providerFactory,
-                        _logger,
-                        stoppingToken,
-                        _smbCredentials);
+                    try
+                    {
+                        await BackupExecutor.RunBackupJobAsync(
+                            job,
+                            _userProfilePath,
+                            providerFactory,
+                            _logger,
+                            stoppingToken,
+                            _smbCredentials);
+                    }
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        // Provider initialization errors can contain connection details.
+                        _logger?.LogError("Backup job {Job} failed (provider {Provider}, {ExceptionType}, error 0x{Error:X8}).",
+                            job.Name, job.Provider, ex.GetType().Name, ex.HResult);
+                    }
                 }
 
                 await Task.Delay(10000, stoppingToken);
