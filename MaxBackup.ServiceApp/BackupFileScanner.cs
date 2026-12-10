@@ -21,10 +21,10 @@ internal static class BackupFileScanner
         return matcher;
     }
 
-    internal static IEnumerable<string> Scan(string source, Matcher matcher)
+    internal static IEnumerable<string> Scan(string source, Matcher matcher, Action<string>? onAccessDenied = null)
     {
         source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
-        var result = matcher.Execute(new IgnoreDirectory(new DirectoryInfo(source), null, [], source));
+        var result = matcher.Execute(new IgnoreDirectory(new DirectoryInfo(source), null, [], source, onAccessDenied));
         return result.Files.Select(file => Path.GetFullPath(Path.Combine(source, file.Path))).ToList();
     }
 
@@ -35,7 +35,8 @@ internal static class BackupFileScanner
     }
 
     private sealed class IgnoreDirectory(DirectoryInfo directory, IgnoreDirectory? parent,
-        IReadOnlyList<IgnoreRule> inherited, string scanRoot, string? name = null) : DirectoryInfoBase
+        IReadOnlyList<IgnoreRule> inherited, string scanRoot, Action<string>? onAccessDenied,
+        string? name = null) : DirectoryInfoBase
     {
         private readonly IReadOnlyList<IgnoreRule> ancestorRules = inherited;
         private IReadOnlyList<IgnoreRule>? rules;
@@ -43,14 +44,17 @@ internal static class BackupFileScanner
         public override string FullName => directory.FullName;
         public override DirectoryInfoBase ParentDirectory => parent!;
 
+        private bool IsBelowScanRoot => FullName.StartsWith(
+            Path.EndsInDirectorySeparator(scanRoot) ? scanRoot : scanRoot + Path.DirectorySeparatorChar,
+            StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(FullName, scanRoot, StringComparison.OrdinalIgnoreCase);
+
         private IReadOnlyList<IgnoreRule> Rules
         {
             get
             {
                 if (rules != null) return rules;
-                if (!string.Equals(FullName, scanRoot, StringComparison.OrdinalIgnoreCase)
-                    && !FullName.StartsWith(Path.EndsInDirectorySeparator(scanRoot) ? scanRoot : scanRoot + Path.DirectorySeparatorChar,
-                        StringComparison.OrdinalIgnoreCase))
+                if (!IsBelowScanRoot && !string.Equals(FullName, scanRoot, StringComparison.OrdinalIgnoreCase))
                     return rules = [];
                 var path = Path.Combine(FullName, ".maxbackupignore");
                 string[] lines;
@@ -81,15 +85,22 @@ internal static class BackupFileScanner
 
         public override IEnumerable<FileSystemInfoBase> EnumerateFileSystemInfos()
         {
-            var active = Rules;
             FileSystemInfo[] entries;
             try { entries = directory.GetFileSystemInfos(); }
             catch (DirectoryNotFoundException) { yield break; }
+            catch (UnauthorizedAccessException) when (IsBelowScanRoot)
+            {
+                onAccessDenied?.Invoke(FullName);
+                yield break;
+            }
+
+            // Reading a directory's ignore rules remains mandatory once its contents are visible.
+            var active = Rules;
             foreach (var entry in entries)
             {
                 if (active.Any(rule => rule.Matches(entry))) continue;
                 if (entry is DirectoryInfo child)
-                    yield return new IgnoreDirectory(child, this, active, scanRoot);
+                    yield return new IgnoreDirectory(child, this, active, scanRoot, onAccessDenied);
                 else if (entry is FileInfo file)
                     yield return new FileInfoWrapper(file);
             }
@@ -99,8 +110,8 @@ internal static class BackupFileScanner
         {
             if (path == ".." && directory.Parent is { } outer)
                 return parent != null
-                    ? new IgnoreDirectory(outer, (IgnoreDirectory?)parent.ParentDirectory, parent.ancestorRules, scanRoot, "..")
-                    : new IgnoreDirectory(outer, null, [], scanRoot, "..");
+                    ? new IgnoreDirectory(outer, (IgnoreDirectory?)parent.ParentDirectory, parent.ancestorRules, scanRoot, onAccessDenied, "..")
+                    : new IgnoreDirectory(outer, null, [], scanRoot, onAccessDenied, "..");
             return EnumerateFileSystemInfos().OfType<DirectoryInfoBase>()
                 .FirstOrDefault(entry => string.Equals(entry.Name, path, StringComparison.OrdinalIgnoreCase))!;
         }

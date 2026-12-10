@@ -1,7 +1,12 @@
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using MaxBackup.ServiceApp;
 using MaxBackup.ServiceApp.Providers;
 using Microsoft.Extensions.Logging;
+using Serilog;
+using Serilog.Extensions.Logging;
+using ILogger = Microsoft.Extensions.Logging.ILogger;
 
 namespace Max.IntegrationTests;
 
@@ -54,6 +59,25 @@ public class BackupIgnoreExecutorTests : IDisposable
         await BackupExecutor.RunBackupJobAsync(Job, root, logger, CancellationToken.None);
         Assert.Empty(Directory.GetFiles(Destination, "*", SearchOption.AllDirectories));
         Assert.Contains(logger.Errors, error => error.Contains(".maxbackupignore"));
+    }
+
+    [Fact]
+    public async Task SerilogUsesTheConfiguredJobNameWithoutAConflictingScopeProperty()
+    {
+        Write(".maxbackupignore", "!unsupported");
+        var logPath = Path.Combine(root, "backup.log");
+        using (var serilog = new LoggerConfiguration().Enrich.FromLogContext()
+                   .WriteTo.File(logPath, outputTemplate: "{Message:lj}{NewLine}{Properties:j}{NewLine}").CreateLogger())
+        using (var loggerFactory = new SerilogLoggerFactory(serilog))
+        {
+            await BackupExecutor.RunBackupJobAsync(Job, root, loggerFactory.CreateLogger<BackupExecutorService>(),
+                CancellationToken.None);
+        }
+
+        var lines = File.ReadAllLines(logPath);
+        Assert.Contains($"Running job {Job.Name}", lines);
+        Assert.Contains($"Error scanning files for job {Job.Name}. Skipping job.", lines);
+        Assert.DoesNotContain(lines, line => line.Contains("\"name\":\"asdf\"", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -165,6 +189,88 @@ public class BackupIgnoreExecutorTests : IDisposable
         Assert.Contains(logger.Errors, error => error.Contains(".maxbackupignore"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnreadableNestedDirectoryIsLoggedAndAccessibleSiblingIsBackedUp(bool cloud)
+    {
+        Write("windows/cache/private.txt", "unreadable");
+        Write("windows/sibling/keep.txt", "keep");
+        var cache = new DirectoryInfo(Path.Combine(Source, "windows", "cache"));
+        SetDirectoryListingDenied(cache, true);
+        var logger = new RecordingLogger();
+        var provider = new RecordingProvider();
+        try
+        {
+            Assert.Throws<UnauthorizedAccessException>(() => cache.GetFileSystemInfos());
+            if (cloud)
+            {
+                await RunCloud(provider, logger);
+                Assert.Equal(["prefix/windows/sibling/keep.txt"], provider.Uploads);
+            }
+            else
+            {
+                await BackupExecutor.RunBackupJobAsync(Job, root, logger, CancellationToken.None);
+                var copied = Path.Combine(Destination, "windows", "sibling", "keep.txt");
+                Assert.True(File.Exists(copied), "The scanner did not reach the accessible sibling.");
+                Assert.Equal("keep", File.ReadAllText(copied));
+                Assert.False(Directory.Exists(Path.Combine(Destination, "windows", "cache")));
+            }
+
+            var warning = Assert.Single(logger.Warnings);
+            Assert.Contains("subtree", warning);
+            Assert.Contains(cache.FullName, warning);
+            Assert.Contains(Job.Name, warning);
+            Assert.Empty(logger.Errors);
+        }
+        finally
+        {
+            SetDirectoryListingDenied(cache, false);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnreadableSourceRootStillFailsScan(bool cloud)
+    {
+        Write("keep.txt", "keep");
+        var source = new DirectoryInfo(Source);
+        SetDirectoryListingDenied(source, true);
+        var logger = new RecordingLogger();
+        var provider = new RecordingProvider();
+        try
+        {
+            if (cloud)
+                await RunCloud(provider, logger);
+            else
+                await BackupExecutor.RunBackupJobAsync(Job, root, logger, CancellationToken.None);
+
+            var error = Assert.Single(logger.Errors);
+            Assert.Contains("Error scanning files", error);
+            Assert.Contains(nameof(UnauthorizedAccessException), error);
+            Assert.Empty(logger.Warnings);
+            Assert.Empty(provider.Uploads);
+            if (!cloud) Assert.Empty(Directory.GetFileSystemEntries(Destination));
+        }
+        finally
+        {
+            SetDirectoryListingDenied(source, false);
+        }
+    }
+
+    private static void SetDirectoryListingDenied(DirectoryInfo directory, bool denied)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var acl = directory.GetAccessControl(AccessControlSections.Access);
+        var rule = new FileSystemAccessRule(identity.User!, FileSystemRights.ListDirectory, AccessControlType.Deny);
+        if (denied)
+            acl.AddAccessRule(rule);
+        else
+            acl.RemoveAccessRuleSpecific(rule);
+        directory.SetAccessControl(acl);
+    }
+
     private Task RunCloud(RecordingProvider provider, ILogger? logger = null, CancellationToken token = default,
         BackupJobConfig? job = null)
     {
@@ -187,6 +293,7 @@ public class BackupIgnoreExecutorTests : IDisposable
     private sealed class RecordingLogger(Action<string>? onMessage = null) : ILogger
     {
         public List<string> Errors { get; } = [];
+        public List<string> Warnings { get; } = [];
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
@@ -194,6 +301,7 @@ public class BackupIgnoreExecutorTests : IDisposable
         {
             onMessage?.Invoke(formatter(state, exception));
             if (logLevel == LogLevel.Error) Errors.Add(formatter(state, exception) + exception);
+            if (logLevel == LogLevel.Warning) Warnings.Add(formatter(state, exception));
         }
     }
 
