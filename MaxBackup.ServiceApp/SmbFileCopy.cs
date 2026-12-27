@@ -8,11 +8,12 @@ internal static class SmbFileCopy
     {
         // Open and read the source under the ordinary backup identity, even when it
         // is on the same server as the destination.
+        var sourceInfo = new FileInfo(source);
         using var input = File.OpenRead(source);
         var length = input.Length;
-        var createdAt = File.GetCreationTimeUtc(source);
-        var modifiedAt = File.GetLastWriteTimeUtc(source);
-        var attributes = File.GetAttributes(source) &
+        var createdAt = sourceInfo.CreationTimeUtc;
+        var modifiedAt = sourceInfo.LastWriteTimeUtc;
+        var attributes = sourceInfo.Attributes &
             (FileAttributes.Archive | FileAttributes.Hidden | FileAttributes.ReadOnly | FileAttributes.System);
 
         var parent = Path.GetDirectoryName(destination)!;
@@ -38,14 +39,24 @@ internal static class SmbFileCopy
                 File.SetLastWriteTimeUtc(temporaryPath, modifiedAt);
                 File.Move(temporaryPath, destination, overwrite: true);
                 temporaryFileExists = false;
-                File.SetAttributes(destination, attributes == 0 ? FileAttributes.Normal : attributes);
+                if ((attributes & (FileAttributes.Hidden | FileAttributes.ReadOnly | FileAttributes.System)) != 0)
+                    File.SetAttributes(destination, attributes);
             });
             return length;
         }
         finally
         {
             if (temporaryFileExists)
-                session.Run(() => File.Delete(temporaryPath));
+            {
+                try
+                {
+                    session.Run(() => File.Delete(temporaryPath));
+                }
+                catch
+                {
+                    // Preserve the original failure instead of masking it during temp cleanup.
+                }
+            }
         }
     }
 
