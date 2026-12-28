@@ -588,7 +588,7 @@ public static class BackupExecutor
 
             var sourcesArray = sources.ToArray();
 
-            await Task.Run(() => BackupFiles(sourcesArray, source, destination, logger, stoppingToken, sessionLease), stoppingToken);
+            await Task.Run(() => BackupFiles(sourcesArray, source, destination, logger, stoppingToken, sessionLease, config.MaxConcurrency), stoppingToken);
         }
     }
 
@@ -600,7 +600,7 @@ public static class BackupExecutor
         CancellationToken stoppingToken,
         ISmbSession? session,
         Func<ISmbSession>? reconnect = null,
-        int maxDegreeOfParallelism = DefaultMaxDegreeOfParallelism)
+        int? maxDegreeOfParallelism = null)
     {
         if (session == null)
         {
@@ -619,13 +619,32 @@ public static class BackupExecutor
         ILogger? logger,
         CancellationToken stoppingToken,
         SmbSessionLease? sessionLease,
-        int maxDegreeOfParallelism = DefaultMaxDegreeOfParallelism)
+        int? maxDegreeOfParallelism = null)
     {
         logger?.LogInformation("Backing up {fileCount} files in {sourceRoot} to {destinationRoot}", sources.Length, sourceRoot, destinationRoot);
 
         if (sources.Length == 0) return;
 
-        var degree = Math.Max(1, maxDegreeOfParallelism);
+        AdaptiveConcurrencyLimiter? adaptiveLimiter = null;
+        int parallelDegree;
+        if (maxDegreeOfParallelism is > 0)
+        {
+            parallelDegree = maxDegreeOfParallelism.Value;
+            logger?.LogInformation("Using configured fixed backup concurrency: {Concurrency}", parallelDegree);
+        }
+        else
+        {
+            adaptiveLimiter = new AdaptiveConcurrencyLimiter(
+                onLimitChanged: (oldLimit, newLimit, reason) =>
+                    logger?.LogInformation(
+                        "Adjusted backup concurrency from {OldLimit} to {NewLimit} ({Reason})",
+                        oldLimit, newLimit, reason));
+            parallelDegree = adaptiveLimiter.MaxLimit;
+            logger?.LogInformation(
+                "Using adaptive backup concurrency (initial {Initial}, range {Min}-{Max})",
+                adaptiveLimiter.CurrentLimit, adaptiveLimiter.MinLimit, adaptiveLimiter.MaxLimit);
+        }
+
         var backupCount = 0;
         var upToDateCount = 0;
         var errorCount = 0;
@@ -637,7 +656,7 @@ public static class BackupExecutor
 
         var parallelOptions = new ParallelOptions
         {
-            MaxDegreeOfParallelism = degree,
+            MaxDegreeOfParallelism = parallelDegree,
             CancellationToken = stoppingToken
         };
 
@@ -647,181 +666,212 @@ public static class BackupExecutor
             {
                 stoppingToken.ThrowIfCancellationRequested();
 
-                var nowTicks = DateTime.UtcNow.Ticks;
-                var scheduledTicks = Volatile.Read(ref nextReportTicks);
-                if (nowTicks >= scheduledTicks &&
-                    Interlocked.CompareExchange(ref nextReportTicks, nowTicks + TimeSpan.FromSeconds(30).Ticks, scheduledTicks) == scheduledTicks)
+                using var concurrencySlot = adaptiveLimiter?.Acquire(stoppingToken);
+                var countAsCompleted = true;
+
+                try
                 {
-                    var processed = Volatile.Read(ref backupCount) + Volatile.Read(ref upToDateCount) +
-                        Volatile.Read(ref errorCount) + Volatile.Read(ref missingCount);
-                    var percent = (processed / (double)sources.Length) * 100;
-                    logger?.LogInformation("Backing up...{percent:0.00}% {processed}/{total}", percent, processed, sources.Length);
-                }
-
-                var relativePath = Path.GetRelativePath(sourceRoot, source);
-                var destination = Path.Combine(destinationRoot, relativePath);
-
-                logger?.LogDebug("Backing up file {file} to {destination}", source, destination);
-
-                var dir = Path.GetDirectoryName(destination);
-                var normalizedDir = dir == null ? null : Path.TrimEndingDirectorySeparator(dir);
-                var reconnectedForFile = false;
-
-                while (true)
-                {
-                    using var handle = sessionLease?.Acquire();
-                    var session = handle?.Session;
-                    var generationId = handle?.GenerationId ?? 0;
-                    var needsTimestampUpdate = false;
-
-                    DestinationFileMetadata? destMetadata;
-                    try
+                    var nowTicks = DateTime.UtcNow.Ticks;
+                    var scheduledTicks = Volatile.Read(ref nextReportTicks);
+                    if (nowTicks >= scheduledTicks &&
+                        Interlocked.CompareExchange(ref nextReportTicks, nowTicks + TimeSpan.FromSeconds(30).Ticks, scheduledTicks) == scheduledTicks)
                     {
-                        if (normalizedDir == null) throw new InvalidOperationException("Parent directory returned null");
+                        var processed = Volatile.Read(ref backupCount) + Volatile.Read(ref upToDateCount) +
+                            Volatile.Read(ref errorCount) + Volatile.Read(ref missingCount);
+                        var percent = (processed / (double)sources.Length) * 100;
+                        logger?.LogInformation("Backing up...{percent:0.00}% {processed}/{total}", percent, processed, sources.Length);
+                    }
 
-                        var needsDirCheck = !verifiedDirectories.ContainsKey(normalizedDir);
-                        destMetadata = ReadDestination(session, () =>
+                    var relativePath = Path.GetRelativePath(sourceRoot, source);
+                    var destination = Path.Combine(destinationRoot, relativePath);
+
+                    logger?.LogDebug("Backing up file {file} to {destination}", source, destination);
+
+                    var dir = Path.GetDirectoryName(destination);
+                    var normalizedDir = dir == null ? null : Path.TrimEndingDirectorySeparator(dir);
+                    var reconnectedForFile = false;
+
+                    while (true)
+                    {
+                        using var handle = sessionLease?.Acquire();
+                        var session = handle?.Session;
+                        var generationId = handle?.GenerationId ?? 0;
+                        var needsTimestampUpdate = false;
+
+                        DestinationFileMetadata? destMetadata;
+                        try
                         {
+                            if (normalizedDir == null) throw new InvalidOperationException("Parent directory returned null");
+
+                            var needsDirCheck = !verifiedDirectories.ContainsKey(normalizedDir);
+                            destMetadata = ReadDestination(session, () =>
+                            {
+                                if (needsDirCheck)
+                                {
+                                    if (!Directory.Exists(normalizedDir))
+                                        Directory.CreateDirectory(normalizedDir);
+                                }
+
+                                return GetDestinationMetadata(destination);
+                            });
                             if (needsDirCheck)
-                            {
-                                if (!Directory.Exists(normalizedDir))
-                                    Directory.CreateDirectory(normalizedDir);
-                            }
-
-                            return GetDestinationMetadata(destination);
-                        });
-                        if (needsDirCheck)
-                            verifiedDirectories.TryAdd(normalizedDir, 0);
-                    }
-                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (IOException ex) when (sessionLease is { CanReconnect: true } && !reconnectedForFile && IsSmbConnectionError(ex))
-                    {
-                        reconnectedForFile = true;
-                        logger?.LogWarning(ex, "SMB connection error checking destination {destination}; reconnecting and retrying once.", destination);
-                        using var reconnected = sessionLease.Reconnect(generationId, () => verifiedDirectories.Clear());
-                        continue;
-                    }
-                    catch (Exception ex)
-                    {
-                        logger?.LogError(ex, "Could not prepare destination {destination} in directory {dir}", destination, normalizedDir);
-                        Interlocked.Increment(ref errorCount);
-                        break;
-                    }
-
-                    try
-                    {
-                        if (destMetadata.HasValue && File.GetLastWriteTimeUtc(source) == destMetadata.Value.LastWriteTimeUtc)
+                                verifiedDirectories.TryAdd(normalizedDir, 0);
+                        }
+                        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                         {
-                            logger?.LogDebug("Destination file already up to date. Skipping. {file}", destination);
-                            Interlocked.Increment(ref upToDateCount);
+                            countAsCompleted = false;
+                            throw;
+                        }
+                        catch (IOException ex) when (sessionLease is { CanReconnect: true } && !reconnectedForFile && IsSmbConnectionError(ex))
+                        {
+                            reconnectedForFile = true;
+                            adaptiveLimiter?.RecordTransientError();
+                            logger?.LogWarning(ex, "SMB connection error checking destination {destination}; reconnecting and retrying once.", destination);
+                            using var reconnected = sessionLease.Reconnect(generationId, () => verifiedDirectories.Clear());
+                            continue;
+                        }
+                        catch (Exception ex)
+                        {
+                            countAsCompleted = false;
+                            if (ex is IOException ioEx && IsSmbConnectionError(ioEx))
+                                adaptiveLimiter?.RecordTransientError();
+                            logger?.LogError(ex, "Could not prepare destination {destination} in directory {dir}", destination, normalizedDir);
+                            Interlocked.Increment(ref errorCount);
                             break;
                         }
 
-                        if (destMetadata.HasValue)
+                        try
                         {
-                            var existingAttributes = destMetadata.Value.Attributes;
-                            var clearedAttributes = existingAttributes & ~(FileAttributes.Hidden | FileAttributes.ReadOnly);
-                            if (clearedAttributes != existingAttributes)
+                            if (destMetadata.HasValue && File.GetLastWriteTimeUtc(source) == destMetadata.Value.LastWriteTimeUtc)
                             {
-                                WriteDestination(session, () => File.SetAttributes(
-                                    destination,
-                                    clearedAttributes == 0 ? FileAttributes.Normal : clearedAttributes));
+                                logger?.LogDebug("Destination file already up to date. Skipping. {file}", destination);
+                                Interlocked.Increment(ref upToDateCount);
+                                break;
                             }
-                        }
 
-                        if (session != null)
-                        {
-                            var copiedBytes = SmbFileCopy.Copy(source, destination, session, stoppingToken);
-                            Interlocked.Add(ref backupByteCount, copiedBytes);
+                            if (destMetadata.HasValue)
+                            {
+                                var existingAttributes = destMetadata.Value.Attributes;
+                                var clearedAttributes = existingAttributes & ~(FileAttributes.Hidden | FileAttributes.ReadOnly);
+                                if (clearedAttributes != existingAttributes)
+                                {
+                                    WriteDestination(session, () => File.SetAttributes(
+                                        destination,
+                                        clearedAttributes == 0 ? FileAttributes.Normal : clearedAttributes));
+                                }
+                            }
+
+                            if (session != null)
+                            {
+                                var copiedBytes = SmbFileCopy.Copy(source, destination, session, stoppingToken);
+                                Interlocked.Add(ref backupByteCount, copiedBytes);
+                                Interlocked.Increment(ref backupCount);
+                                break;
+                            }
+
+                            File.Copy(source, destination, true);
                             Interlocked.Increment(ref backupCount);
+                            Interlocked.Add(ref backupByteCount, new FileInfo(destination).Length);
+                            needsTimestampUpdate = true;
+                        }
+                        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                        {
+                            countAsCompleted = false;
+                            throw;
+                        }
+                        catch (DirectoryNotFoundException ex) when (session == null)
+                        {
+                            countAsCompleted = false;
+                            if (normalizedDir != null)
+                                verifiedDirectories.TryRemove(normalizedDir, out _);
+                            logger?.LogDebug(ex, ex.Message);
+                            Interlocked.Increment(ref missingCount);
+                            break;
+                        }
+                        catch (DirectoryNotFoundException ex) when (session != null)
+                        {
+                            countAsCompleted = false;
+                            if (normalizedDir != null)
+                                verifiedDirectories.TryRemove(normalizedDir, out _);
+                            logger?.LogError(ex, "Could not back up {file} to {destination}", source, destination);
+                            Interlocked.Increment(ref errorCount);
+                            break;
+                        }
+                        catch (FileNotFoundException ex) when (session == null)
+                        {
+                            countAsCompleted = false;
+                            logger?.LogDebug(ex, "File not found {file}", source);
+                            Interlocked.Increment(ref missingCount);
+                            break;
+                        }
+                        catch (IOException ex) when (sessionLease is { CanReconnect: true } && !reconnectedForFile && IsSmbConnectionError(ex))
+                        {
+                            reconnectedForFile = true;
+                            adaptiveLimiter?.RecordTransientError();
+                            logger?.LogWarning(ex, "SMB connection error backing up {file}; reconnecting and retrying once.", source);
+                            using var reconnected = sessionLease.Reconnect(generationId, () => verifiedDirectories.Clear());
+                            continue;
+                        }
+                        catch (IOException ex) when (ex.HResult == -2147024864)
+                        {
+                            // file in use by another process
+                            countAsCompleted = false;
+                            logger?.LogWarning(ex.Message);
+                            Interlocked.Increment(ref errorCount);
+                            break;
+                        }
+                        catch (UnauthorizedAccessException ex)
+                        {
+                            countAsCompleted = false;
+                            logger?.LogWarning(ex.Message);
+                            Interlocked.Increment(ref errorCount);
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            countAsCompleted = false;
+                            if (ex is IOException ioEx && IsSmbConnectionError(ioEx))
+                                adaptiveLimiter?.RecordTransientError();
+                            logger?.LogError(ex, "Could not back up {file} to {destination}", source, destination);
+                            Interlocked.Increment(ref errorCount);
                             break;
                         }
 
-                        File.Copy(source, destination, true);
-                        Interlocked.Increment(ref backupCount);
-                        Interlocked.Add(ref backupByteCount, new FileInfo(destination).Length);
-                        needsTimestampUpdate = true;
-                    }
-                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (DirectoryNotFoundException ex) when (session == null)
-                    {
-                        if (normalizedDir != null)
-                            verifiedDirectories.TryRemove(normalizedDir, out _);
-                        logger?.LogDebug(ex, ex.Message);
-                        Interlocked.Increment(ref missingCount);
-                        break;
-                    }
-                    catch (DirectoryNotFoundException ex) when (session != null)
-                    {
-                        if (normalizedDir != null)
-                            verifiedDirectories.TryRemove(normalizedDir, out _);
-                        logger?.LogError(ex, "Could not back up {file} to {destination}", source, destination);
-                        Interlocked.Increment(ref errorCount);
-                        break;
-                    }
-                    catch (FileNotFoundException ex) when (session == null)
-                    {
-                        logger?.LogDebug(ex, "File not found {file}", source);
-                        Interlocked.Increment(ref missingCount);
-                        break;
-                    }
-                    catch (IOException ex) when (sessionLease is { CanReconnect: true } && !reconnectedForFile && IsSmbConnectionError(ex))
-                    {
-                        reconnectedForFile = true;
-                        logger?.LogWarning(ex, "SMB connection error backing up {file}; reconnecting and retrying once.", source);
-                        using var reconnected = sessionLease.Reconnect(generationId, () => verifiedDirectories.Clear());
-                        continue;
-                    }
-                    catch (IOException ex) when (ex.HResult == -2147024864)
-                    {
-                        // file in use by another process
-                        logger?.LogWarning(ex.Message);
-                        Interlocked.Increment(ref errorCount);
-                        break;
-                    }
-                    catch (UnauthorizedAccessException ex)
-                    {
-                        logger?.LogWarning(ex.Message);
-                        Interlocked.Increment(ref errorCount);
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        logger?.LogError(ex, "Could not back up {file} to {destination}", source, destination);
-                        Interlocked.Increment(ref errorCount);
-                        break;
-                    }
+                        if (needsTimestampUpdate)
+                        {
+                            try
+                            {
+                                var createTime = File.GetCreationTime(source);
+                                File.SetCreationTime(destination, createTime);
+                            }
+                            catch (Exception ex)
+                            {
+                                logger?.LogError(ex, "Could not update creation time for {file}", destination);
+                            }
 
-                    if (needsTimestampUpdate)
-                    {
-                        try
-                        {
-                            var createTime = File.GetCreationTime(source);
-                            File.SetCreationTime(destination, createTime);
-                        }
-                        catch (Exception ex)
-                        {
-                            logger?.LogError(ex, "Could not update creation time for {file}", destination);
+                            try
+                            {
+                                var writeTime = File.GetLastWriteTime(source);
+                                File.SetLastWriteTime(destination, writeTime);
+                            }
+                            catch (Exception ex)
+                            {
+                                logger?.LogError(ex, "Could not update write time for {file}", destination);
+                            }
                         }
 
-                        try
-                        {
-                            var writeTime = File.GetLastWriteTime(source);
-                            File.SetLastWriteTime(destination, writeTime);
-                        }
-                        catch (Exception ex)
-                        {
-                            logger?.LogError(ex, "Could not update write time for {file}", destination);
-                        }
+                        break;
                     }
-
-                    break;
+                }
+                catch
+                {
+                    countAsCompleted = false;
+                    throw;
+                }
+                finally
+                {
+                    if (!countAsCompleted)
+                        concurrencySlot?.SuppressCompletion();
                 }
             });
         }

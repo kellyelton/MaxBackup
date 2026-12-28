@@ -67,11 +67,13 @@ namespace max
                         .AddColumn(new TableColumn("Source").Centered())
                         .AddColumn(new TableColumn("Destination").Centered())
                         .AddColumn(new TableColumn("Provider").Centered())
-                        .AddColumn(new TableColumn("SMB credential ID").Centered());
+                        .AddColumn(new TableColumn("SMB ID").Centered())
+                        .AddColumn(new TableColumn("Conc").Centered());
                     foreach (var job in config.Backup.Jobs)
                         table.AddRow(Markup.Escape(job.Name), Markup.Escape(job.Source), Markup.Escape(job.Destination),
                             job.Provider == null ? "[dim]local[/]" : Markup.Escape(job.Provider),
-                            Markup.Escape(job.SmbCredentialId ?? ""));
+                            Markup.Escape(job.SmbCredentialId ?? ""),
+                            job.MaxConcurrency.HasValue ? job.MaxConcurrency.Value.ToString() : "[dim]auto[/]");
                     AnsiConsole.Write(table);
                     return 0;
                 });
@@ -83,6 +85,10 @@ namespace max
             private readonly Option<string?> _smbCredentialOpt = new("--smb-credential-id")
             {
                 Description = "Saved SMB credential ID for the destination share"
+            };
+            private readonly Option<int?> _maxConcurrencyOpt = new("--max-concurrency")
+            {
+                Description = "Optional fixed concurrency cap (omit for adaptive concurrency)"
             };
             private readonly Argument<string> _nameArg = new("name") { Description = "Job name" };
             private readonly Argument<string> _sourceArg = new("source") { Description = "Source path" };
@@ -121,6 +127,7 @@ namespace max
                 Options.Add(_providerOpt);
 
                 Options.Add(_smbCredentialOpt);
+                Options.Add(_maxConcurrencyOpt);
 
                 this.SetAction(async (parseResult, _) =>
                 {
@@ -130,6 +137,12 @@ namespace max
                     var include = parseResult.GetValue(_includeOpt) ?? Array.Empty<string>();
                     var exclude = parseResult.GetValue(_excludeOpt) ?? Array.Empty<string>();
                     var provider = parseResult.GetValue(_providerOpt);
+                    var maxConcurrency = parseResult.GetValue(_maxConcurrencyOpt);
+                    if (maxConcurrency is <= 0)
+                    {
+                        Console.Error.WriteLine("--max-concurrency must be a positive integer.");
+                        return 1;
+                    }
                     var config_file_path = GetConfigPath(parseResult, config_path);
                     var config = LoadConfig(config_file_path) ?? new Config(new Backup(Array.Empty<Job>()), null);
                     
@@ -152,7 +165,7 @@ namespace max
                         return 1;
 
                     var jobs = config.Backup.Jobs.ToList();
-                    jobs.Add(new Job(name, source, destination, include, exclude, provider, credentialId));
+                    jobs.Add(new Job(name, source, destination, include, exclude, provider, credentialId, maxConcurrency));
                     config = config with { Backup = config.Backup with { Jobs = jobs.ToArray() } };
                     SaveConfig(config_file_path, config);
                     
@@ -178,6 +191,14 @@ namespace max
             private readonly Option<bool> _clearSmbCredentialOpt = new("--clear-smb-credential")
             {
                 Description = "Unlink the SMB credential from this job"
+            };
+            private readonly Option<int?> _maxConcurrencyOpt = new("--max-concurrency")
+            {
+                Description = "Optional fixed concurrency cap (must be >= 1)"
+            };
+            private readonly Option<bool> _clearMaxConcurrencyOpt = new("--clear-max-concurrency")
+            {
+                Description = "Remove the fixed concurrency cap and return to adaptive concurrency"
             };
             private readonly Argument<string> _nameArg = new("name") { Description = "Job name" };
             private readonly Option<string?> _sourceOpt;
@@ -213,6 +234,8 @@ namespace max
 
                 Options.Add(_smbCredentialOpt);
                 Options.Add(_clearSmbCredentialOpt);
+                Options.Add(_maxConcurrencyOpt);
+                Options.Add(_clearMaxConcurrencyOpt);
 
                 this.SetAction(async (parseResult, _) =>
                 {
@@ -244,7 +267,21 @@ namespace max
                         return 1;
                     }
 
+                    var requestedMaxConcurrency = parseResult.GetValue(_maxConcurrencyOpt);
+                    var clearMaxConcurrency = parseResult.GetValue(_clearMaxConcurrencyOpt);
+                    if (clearMaxConcurrency && requestedMaxConcurrency.HasValue)
+                    {
+                        Console.Error.WriteLine("Cannot use both --max-concurrency and --clear-max-concurrency.");
+                        return 1;
+                    }
+                    if (requestedMaxConcurrency is <= 0)
+                    {
+                        Console.Error.WriteLine("--max-concurrency must be a positive integer.");
+                        return 1;
+                    }
+
                     var credentialId = clearCredential ? null : requestedId ?? job.SmbCredentialId;
+                    var maxConcurrency = clearMaxConcurrency ? null : requestedMaxConcurrency ?? job.MaxConcurrency;
                     var effectiveDestination = destination ?? job.Destination;
                     if (credentialId != null && (requestedId != null || destination != null) &&
                         !await SmbCommand.ValidateLinkAsync(credentialId, effectiveDestination, job.Provider, smbRequestAsync))
@@ -257,7 +294,8 @@ namespace max
                         (include.Length > 0 ? include : job.Include ?? Array.Empty<string>()),
                         (exclude.Length > 0 ? exclude : job.Exclude ?? Array.Empty<string>()),
                         job.Provider,
-                        credentialId
+                        credentialId,
+                        maxConcurrency
                     );
                     config = config with { Backup = config.Backup with { Jobs = jobs.ToArray() } };
                     SaveConfig(config_file_path, config);
@@ -325,7 +363,8 @@ namespace max
         string[] Include, 
         string[] Exclude,
         string? Provider = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SmbCredentialId = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SmbCredentialId = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MaxConcurrency = null);
     
     // Provider configuration types for JSON serialization
     [System.Text.Json.Serialization.JsonPolymorphic(TypeDiscriminatorPropertyName = "Type")]

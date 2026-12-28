@@ -115,6 +115,35 @@ public class JobsCommandTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task JobsCreateModifyList_MaxConcurrencyRoundTripsAndClears()
+    {
+        var source = _cli.CreateSourceDirectory("mc-src");
+        var dest = _cli.CreateDestinationDirectory("mc-dst");
+
+        var createResult = await _cli.RunMaxWithConfigAsync("jobs", "create", "McJob", source, dest, "--max-concurrency", "4");
+        Assert.Equal(0, createResult.ExitCode);
+        Assert.Contains("\"MaxConcurrency\": 4", _cli.ReadConfigFile());
+
+        var listFixed = await _cli.RunMaxWithConfigAsync("jobs", "list");
+        Assert.Equal(0, listFixed.ExitCode);
+        Assert.Contains("4", listFixed.StandardOutput);
+
+        var badResult = await _cli.RunMaxWithConfigAsync("jobs", "modify", "McJob", "--max-concurrency", "0");
+        Assert.Equal(1, badResult.ExitCode);
+
+        var conflictResult = await _cli.RunMaxWithConfigAsync("jobs", "modify", "McJob", "--max-concurrency", "2", "--clear-max-concurrency");
+        Assert.Equal(1, conflictResult.ExitCode);
+
+        var clearResult = await _cli.RunMaxWithConfigAsync("jobs", "modify", "McJob", "--clear-max-concurrency");
+        Assert.Equal(0, clearResult.ExitCode);
+        Assert.DoesNotContain("MaxConcurrency", _cli.ReadConfigFile());
+
+        var listAuto = await _cli.RunMaxWithConfigAsync("jobs", "list");
+        Assert.Equal(0, listAuto.ExitCode);
+        Assert.Contains("auto", listAuto.StandardOutput);
+    }
+
+    [Fact]
     public async Task JobsList_WithVerboseFlag_Works()
     {
         // Arrange

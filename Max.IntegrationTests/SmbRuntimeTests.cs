@@ -276,7 +276,7 @@ public sealed class SmbRuntimeTests : IAsyncLifetime
         using var session = new CountingSession();
         BackupExecutor.BackupFiles(
             [.. sources], sourceDir, destDir, logger, CancellationToken.None, session,
-            maxDegreeOfParallelism: BackupExecutor.DefaultMaxDegreeOfParallelism);
+            maxDegreeOfParallelism: 8);
 
         Assert.All(Enumerable.Range(0, 32), i =>
             Assert.Equal($"payload-{i:D2}", File.ReadAllText(Path.Combine(nestedDst, $"file-{i:D2}.txt"))));
@@ -302,7 +302,7 @@ public sealed class SmbRuntimeTests : IAsyncLifetime
         var logger = new RecordingLogger();
         BackupExecutor.BackupFiles(
             sources, sourceDir, destDir, logger, CancellationToken.None, session: null,
-            maxDegreeOfParallelism: BackupExecutor.DefaultMaxDegreeOfParallelism);
+            maxDegreeOfParallelism: 8);
 
         Assert.All(Enumerable.Range(0, 24), i =>
             Assert.Equal($"local-{i:D2}", File.ReadAllText(Path.Combine(nestedDst, $"item-{i:D2}.txt"))));
@@ -380,6 +380,116 @@ public sealed class SmbRuntimeTests : IAsyncLifetime
             Assert.Equal($"reconnected-{i:D2}", File.ReadAllText(Path.Combine(destDir, $"r-{i:D2}.txt"))));
     }
 
+    [Fact]
+    public void BackupFilesHonorsFixedMaxConcurrencyOfOne()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("conc1-src");
+        var destDir = _fixture.CreateDestinationDirectory("conc1-dst");
+        var sources = Enumerable.Range(0, 8).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"s-{i}.txt");
+            File.WriteAllText(src, $"serial-{i}");
+            return src;
+        }).ToArray();
+
+        using var session = new ConcurrencyTrackingSession(delayMs: 10);
+        BackupExecutor.BackupFiles(sources, sourceDir, destDir, null, CancellationToken.None, session, maxDegreeOfParallelism: 1);
+
+        Assert.Equal(1, session.MaxObservedConcurrency);
+        Assert.All(Enumerable.Range(0, 8), i =>
+            Assert.Equal($"serial-{i}", File.ReadAllText(Path.Combine(destDir, $"s-{i}.txt"))));
+    }
+
+    [Fact]
+    public void BackupFilesHonorsFixedMaxConcurrencyCapOfFour()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("conc4-src");
+        var destDir = _fixture.CreateDestinationDirectory("conc4-dst");
+        var sources = Enumerable.Range(0, 16).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"c-{i}.txt");
+            File.WriteAllText(src, $"capped-{i}");
+            return src;
+        }).ToArray();
+
+        using var session = new ConcurrencyTrackingSession(delayMs: 25);
+        BackupExecutor.BackupFiles(sources, sourceDir, destDir, null, CancellationToken.None, session, maxDegreeOfParallelism: 4);
+
+        Assert.InRange(session.MaxObservedConcurrency, 2, 4);
+        Assert.All(Enumerable.Range(0, 16), i =>
+            Assert.Equal($"capped-{i}", File.ReadAllText(Path.Combine(destDir, $"c-{i}.txt"))));
+    }
+
+    [Fact]
+    public void BackupFilesUsesAdaptiveConcurrencyWhenMaxConcurrencyIsNull()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("conc-auto-src");
+        var destDir = _fixture.CreateDestinationDirectory("conc-auto-dst");
+        var sources = Enumerable.Range(0, 16).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"a-{i}.txt");
+            File.WriteAllText(src, $"auto-{i}");
+            return src;
+        }).ToArray();
+
+        var logger = new RecordingLogger();
+        using var session = new ConcurrencyTrackingSession(delayMs: 20);
+        BackupExecutor.BackupFiles(sources, sourceDir, destDir, logger, CancellationToken.None, session, maxDegreeOfParallelism: null);
+
+        Assert.Contains(logger.Messages, m => m.StartsWith("Using adaptive backup concurrency", StringComparison.Ordinal));
+        Assert.InRange(session.MaxObservedConcurrency, 2, AdaptiveConcurrencyLimiter.DefaultInitial);
+        Assert.All(Enumerable.Range(0, 16), i =>
+            Assert.Equal($"auto-{i}", File.ReadAllText(Path.Combine(destDir, $"a-{i}.txt"))));
+    }
+
+    private sealed class ConcurrencyTrackingSession(int delayMs) : ISmbSession
+    {
+        private int _inFlight;
+        private int _maxObserved;
+        public int MaxObservedConcurrency => Volatile.Read(ref _maxObserved);
+
+        public void Run(Action operation)
+        {
+            Enter();
+            try
+            {
+                Thread.Sleep(delayMs);
+                operation();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+
+        public T Run<T>(Func<T> operation)
+        {
+            Enter();
+            try
+            {
+                Thread.Sleep(delayMs);
+                return operation();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+
+        private void Enter()
+        {
+            var current = Interlocked.Increment(ref _inFlight);
+            while (true)
+            {
+                var observed = Volatile.Read(ref _maxObserved);
+                if (current <= observed || Interlocked.CompareExchange(ref _maxObserved, current, observed) == observed)
+                    break;
+            }
+        }
+
+        public void Dispose() { }
+    }
+
     private sealed class AlwaysFailingSession(int hresult) : ISmbSession
     {
         public bool Disposed { get; private set; }
@@ -405,16 +515,17 @@ public sealed class SmbRuntimeTests : IAsyncLifetime
 
     private sealed class CountingSession : ISmbSession
     {
-        public int RunCount { get; private set; }
+        private int _runCount;
+        public int RunCount => Volatile.Read(ref _runCount);
         public bool Disposed { get; private set; }
         public void Run(Action operation)
         {
-            RunCount++;
+            Interlocked.Increment(ref _runCount);
             operation();
         }
         public T Run<T>(Func<T> operation)
         {
-            RunCount++;
+            Interlocked.Increment(ref _runCount);
             return operation();
         }
         public void Dispose() => Disposed = true;
