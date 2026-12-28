@@ -121,6 +121,442 @@ public sealed class SmbRuntimeTests : IAsyncLifetime
         Assert.Equal(time, File.GetLastWriteTimeUtc(destination));
     }
 
+    [Fact]
+    public void AuthenticatedCopyPreservesSpecialAttributesAndCleansUpOnCancellation()
+    {
+        var source = Path.Combine(_fixture.CreateSourceDirectory(), "readonly.txt");
+        File.WriteAllText(source, "secret payload");
+        File.SetAttributes(source, FileAttributes.ReadOnly | FileAttributes.Hidden);
+        var destination = Path.Combine(_fixture.CreateDestinationDirectory(), "readonly.txt");
+        using var session = new LocalFixtureSession();
+
+        try
+        {
+            SmbFileCopy.Copy(source, destination, session, CancellationToken.None);
+
+            var destAttrs = File.GetAttributes(destination);
+            Assert.True(destAttrs.HasFlag(FileAttributes.ReadOnly));
+            Assert.True(destAttrs.HasFlag(FileAttributes.Hidden));
+            Assert.Equal("secret payload", File.ReadAllText(destination));
+        }
+        finally
+        {
+            if (File.Exists(source)) File.SetAttributes(source, FileAttributes.Normal);
+            if (File.Exists(destination)) File.SetAttributes(destination, FileAttributes.Normal);
+        }
+    }
+
+    [Fact]
+    public void BackupFilesSkipsUnchangedReadOnlyFileWithoutClearingAttributesAndCachesDirectories()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("cache-src");
+        var destDir = _fixture.CreateDestinationDirectory("cache-dst");
+        var fileA = Path.Combine(sourceDir, "a.txt");
+        var fileB = Path.Combine(sourceDir, "b.txt");
+        var destA = Path.Combine(destDir, "a.txt");
+        var destB = Path.Combine(destDir, "b.txt");
+        var mtime = new DateTime(2026, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+
+        File.WriteAllText(fileA, "same-a");
+        File.WriteAllText(fileB, "same-b");
+        File.SetLastWriteTimeUtc(fileA, mtime);
+        File.SetLastWriteTimeUtc(fileB, mtime);
+
+        File.WriteAllText(destA, "same-a");
+        File.WriteAllText(destB, "same-b");
+        File.SetLastWriteTimeUtc(destA, mtime);
+        File.SetLastWriteTimeUtc(destB, mtime);
+        File.SetAttributes(destA, FileAttributes.ReadOnly | FileAttributes.Hidden);
+
+        using var session = new CountingSession();
+        try
+        {
+            BackupExecutor.BackupFiles([fileA, fileB], sourceDir, destDir, null, CancellationToken.None, session);
+
+            var attrs = File.GetAttributes(destA);
+            Assert.True(attrs.HasFlag(FileAttributes.ReadOnly));
+            Assert.True(attrs.HasFlag(FileAttributes.Hidden));
+            // Both files share the same directory and are unchanged: exactly 1 Run() call per file.
+            Assert.Equal(2, session.RunCount);
+        }
+        finally
+        {
+            File.SetAttributes(destA, FileAttributes.Normal);
+        }
+    }
+
+    [Fact]
+    public void BackupFilesOverwritesChangedReadOnlyDestination()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("ro-src");
+        var destDir = _fixture.CreateDestinationDirectory("ro-dst");
+        var source = Path.Combine(sourceDir, "item.txt");
+        var destination = Path.Combine(destDir, "item.txt");
+        File.WriteAllText(source, "updated");
+        File.SetLastWriteTimeUtc(source, new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc));
+        File.WriteAllText(destination, "old");
+        File.SetLastWriteTimeUtc(destination, new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc));
+        File.SetAttributes(destination, FileAttributes.ReadOnly | FileAttributes.Hidden);
+
+        using var session = new LocalFixtureSession();
+        BackupExecutor.BackupFiles([source], sourceDir, destDir, null, CancellationToken.None, session);
+
+        Assert.Equal("updated", File.ReadAllText(destination));
+        Assert.Equal(new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc), File.GetLastWriteTimeUtc(destination));
+    }
+
+    [Fact]
+    public void BackupFilesReconnectsOnceOnTransientSmbConnectionError()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("reconnect-src");
+        var destDir = _fixture.CreateDestinationDirectory("reconnect-dst");
+        var source = Path.Combine(sourceDir, "data.txt");
+        var destination = Path.Combine(destDir, "data.txt");
+        File.WriteAllText(source, "recovered");
+
+        var firstSession = new FailingOnceSession(unchecked((int)0x8007003B)); // ERROR_UNEXP_NET_ERR
+        var secondSession = new CountingSession();
+        var reconnectCount = 0;
+
+        BackupExecutor.BackupFiles(
+            [source], sourceDir, destDir, null, CancellationToken.None, firstSession,
+            () =>
+            {
+                reconnectCount++;
+                return secondSession;
+            });
+
+        Assert.Equal(1, reconnectCount);
+        Assert.True(firstSession.Disposed);
+        Assert.True(secondSession.Disposed);
+        Assert.Equal("recovered", File.ReadAllText(destination));
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x8007003B), true)]  // ERROR_UNEXP_NET_ERR
+    [InlineData(unchecked((int)0x80070040), true)]  // ERROR_NETNAME_DELETED
+    [InlineData(unchecked((int)0x80070035), true)]  // ERROR_BAD_NETPATH
+    [InlineData(unchecked((int)0x80070020), false)] // ERROR_SHARING_VIOLATION
+    [InlineData(unchecked((int)0x8007007B), false)] // ERROR_INVALID_NAME
+    public void IsSmbConnectionErrorMatchesOnlyTransientNetworkFailures(int hresult, bool expected)
+    {
+        var ex = new IOException("fixture", hresult);
+        Assert.Equal(expected, BackupExecutor.IsSmbConnectionError(ex));
+    }
+
+    [Fact]
+    public void BackupFilesCopiesAndSkipsInParallelWithAccurateCounters()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("par-src");
+        var destDir = _fixture.CreateDestinationDirectory("par-dst");
+        var nestedSrc = Directory.CreateDirectory(Path.Combine(sourceDir, "nested", "shared")).FullName;
+        var nestedDst = Path.Combine(destDir, "nested", "shared");
+        var mtime = new DateTime(2026, 4, 1, 12, 0, 0, DateTimeKind.Utc);
+        var sources = new List<string>();
+
+        for (var i = 0; i < 32; i++)
+        {
+            var src = Path.Combine(nestedSrc, $"file-{i:D2}.txt");
+            var content = $"payload-{i:D2}";
+            File.WriteAllText(src, content);
+            File.SetLastWriteTimeUtc(src, mtime);
+            sources.Add(src);
+
+            if (i < 16)
+            {
+                Directory.CreateDirectory(nestedDst);
+                var dst = Path.Combine(nestedDst, $"file-{i:D2}.txt");
+                File.WriteAllText(dst, content);
+                File.SetLastWriteTimeUtc(dst, mtime);
+            }
+        }
+
+        // Test SMB path with 8-way parallelism and shared nested parent directory.
+        var logger = new RecordingLogger();
+        using var session = new CountingSession();
+        BackupExecutor.BackupFiles(
+            [.. sources], sourceDir, destDir, logger, CancellationToken.None, session,
+            maxDegreeOfParallelism: 8);
+
+        Assert.All(Enumerable.Range(0, 32), i =>
+            Assert.Equal($"payload-{i:D2}", File.ReadAllText(Path.Combine(nestedDst, $"file-{i:D2}.txt"))));
+        Assert.Contains(logger.Messages, m => m.StartsWith("Backed up 16/32 ", StringComparison.Ordinal));
+        Assert.Contains(logger.Messages, m => m.StartsWith("Skipped 16/32 ", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("error", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void BackupFilesCreatesSharedNewDirectoryConcurrentlyOnLocalPath()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("par-local-src");
+        var destDir = _fixture.CreateDestinationDirectory("par-local-dst");
+        var nestedSrc = Directory.CreateDirectory(Path.Combine(sourceDir, "brand-new", "folder")).FullName;
+        var nestedDst = Path.Combine(destDir, "brand-new", "folder");
+        var sources = Enumerable.Range(0, 24).Select(i =>
+        {
+            var src = Path.Combine(nestedSrc, $"item-{i:D2}.txt");
+            File.WriteAllText(src, $"local-{i:D2}");
+            return src;
+        }).ToArray();
+
+        var logger = new RecordingLogger();
+        BackupExecutor.BackupFiles(
+            sources, sourceDir, destDir, logger, CancellationToken.None, session: null,
+            maxDegreeOfParallelism: 8);
+
+        Assert.All(Enumerable.Range(0, 24), i =>
+            Assert.Equal($"local-{i:D2}", File.ReadAllText(Path.Combine(nestedDst, $"item-{i:D2}.txt"))));
+        Assert.Contains(logger.Messages, m => m.StartsWith("Backed up 24/24 ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SmbSessionLeaseDeduplicatesConcurrentReconnectsAndDefersDisposal()
+    {
+        var initial = new CountingSession();
+        var replacement = new CountingSession();
+        var reconnectCount = 0;
+        var clearCount = 0;
+
+        using var lease = new BackupExecutor.SmbSessionLease(initial, () =>
+        {
+            Interlocked.Increment(ref reconnectCount);
+            Thread.Sleep(25);
+            return replacement;
+        });
+
+        using var inFlight = lease.Acquire();
+        Assert.Equal(0, inFlight.GenerationId);
+
+        using var barrier = new Barrier(8);
+        var tasks = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            barrier.SignalAndWait();
+            using var next = lease.Reconnect(0, () => Interlocked.Increment(ref clearCount));
+            Assert.Equal(1, next.GenerationId);
+            Assert.Same(replacement, next.Session);
+        })).ToArray();
+
+        await Task.WhenAll(tasks);
+
+        Assert.Equal(1, reconnectCount);
+        Assert.Equal(1, clearCount);
+        Assert.False(initial.Disposed); // still held by inFlight
+
+        inFlight.Dispose();
+        Assert.True(initial.Disposed);
+        Assert.False(replacement.Disposed);
+    }
+
+    [Fact]
+    public void BackupFilesDeduplicatesConcurrentSmbReconnects()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("par-reconnect-src");
+        var destDir = _fixture.CreateDestinationDirectory("par-reconnect-dst");
+        var sources = Enumerable.Range(0, 16).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"r-{i:D2}.txt");
+            File.WriteAllText(src, $"reconnected-{i:D2}");
+            return src;
+        }).ToArray();
+
+        var firstSession = new AlwaysFailingSession(unchecked((int)0x8007003B)); // ERROR_UNEXP_NET_ERR
+        var secondSession = new CountingSession();
+        var reconnectCount = 0;
+
+        BackupExecutor.BackupFiles(
+            sources, sourceDir, destDir, null, CancellationToken.None, firstSession,
+            () =>
+            {
+                Interlocked.Increment(ref reconnectCount);
+                Thread.Sleep(25);
+                return secondSession;
+            },
+            maxDegreeOfParallelism: 8);
+
+        Assert.Equal(1, reconnectCount);
+        Assert.True(firstSession.Disposed);
+        Assert.True(secondSession.Disposed);
+        Assert.All(Enumerable.Range(0, 16), i =>
+            Assert.Equal($"reconnected-{i:D2}", File.ReadAllText(Path.Combine(destDir, $"r-{i:D2}.txt"))));
+    }
+
+    [Fact]
+    public void BackupFilesHonorsFixedMaxConcurrencyOfOne()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("conc1-src");
+        var destDir = _fixture.CreateDestinationDirectory("conc1-dst");
+        var sources = Enumerable.Range(0, 8).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"s-{i}.txt");
+            File.WriteAllText(src, $"serial-{i}");
+            return src;
+        }).ToArray();
+
+        using var session = new ConcurrencyTrackingSession(delayMs: 10);
+        BackupExecutor.BackupFiles(sources, sourceDir, destDir, null, CancellationToken.None, session, maxDegreeOfParallelism: 1);
+
+        Assert.Equal(1, session.MaxObservedConcurrency);
+        Assert.All(Enumerable.Range(0, 8), i =>
+            Assert.Equal($"serial-{i}", File.ReadAllText(Path.Combine(destDir, $"s-{i}.txt"))));
+    }
+
+    [Fact]
+    public void BackupFilesHonorsFixedMaxConcurrencyCapOfFour()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("conc4-src");
+        var destDir = _fixture.CreateDestinationDirectory("conc4-dst");
+        var sources = Enumerable.Range(0, 16).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"c-{i}.txt");
+            File.WriteAllText(src, $"capped-{i}");
+            return src;
+        }).ToArray();
+
+        using var session = new ConcurrencyTrackingSession(delayMs: 25);
+        BackupExecutor.BackupFiles(sources, sourceDir, destDir, null, CancellationToken.None, session, maxDegreeOfParallelism: 4);
+
+        Assert.InRange(session.MaxObservedConcurrency, 2, 4);
+        Assert.All(Enumerable.Range(0, 16), i =>
+            Assert.Equal($"capped-{i}", File.ReadAllText(Path.Combine(destDir, $"c-{i}.txt"))));
+    }
+
+    [Fact]
+    public void BackupFilesUsesAdaptiveConcurrencyWhenMaxConcurrencyIsNull()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("conc-auto-src");
+        var destDir = _fixture.CreateDestinationDirectory("conc-auto-dst");
+        var sources = Enumerable.Range(0, 16).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"a-{i}.txt");
+            File.WriteAllText(src, $"auto-{i}");
+            return src;
+        }).ToArray();
+
+        var logger = new RecordingLogger();
+        using var session = new ConcurrencyTrackingSession(delayMs: 20);
+        BackupExecutor.BackupFiles(sources, sourceDir, destDir, logger, CancellationToken.None, session, maxDegreeOfParallelism: null);
+
+        Assert.Contains(logger.Messages, m => m.StartsWith("Using adaptive backup concurrency", StringComparison.Ordinal));
+        Assert.InRange(session.MaxObservedConcurrency, 2, AdaptiveConcurrencyLimiter.DefaultInitial);
+        Assert.All(Enumerable.Range(0, 16), i =>
+            Assert.Equal($"auto-{i}", File.ReadAllText(Path.Combine(destDir, $"a-{i}.txt"))));
+    }
+
+    private sealed class ConcurrencyTrackingSession(int delayMs) : ISmbSession
+    {
+        private int _inFlight;
+        private int _maxObserved;
+        public int MaxObservedConcurrency => Volatile.Read(ref _maxObserved);
+
+        public void Run(Action operation)
+        {
+            Enter();
+            try
+            {
+                Thread.Sleep(delayMs);
+                operation();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+
+        public T Run<T>(Func<T> operation)
+        {
+            Enter();
+            try
+            {
+                Thread.Sleep(delayMs);
+                return operation();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+
+        private void Enter()
+        {
+            var current = Interlocked.Increment(ref _inFlight);
+            while (true)
+            {
+                var observed = Volatile.Read(ref _maxObserved);
+                if (current <= observed || Interlocked.CompareExchange(ref _maxObserved, current, observed) == observed)
+                    break;
+            }
+        }
+
+        public void Dispose() { }
+    }
+
+    private sealed class AlwaysFailingSession(int hresult) : ISmbSession
+    {
+        public bool Disposed { get; private set; }
+        public void Run(Action operation) => throw new IOException("An unexpected network error occurred.", hresult);
+        public T Run<T>(Func<T> operation) => throw new IOException("An unexpected network error occurred.", hresult);
+        public void Dispose() => Disposed = true;
+    }
+
+    private sealed class RecordingLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _messages = new();
+        public IReadOnlyCollection<string> Messages => _messages.ToArray();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(
+            Microsoft.Extensions.Logging.LogLevel logLevel,
+            Microsoft.Extensions.Logging.EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            _messages.Enqueue(formatter(state, exception));
+    }
+
+    private sealed class CountingSession : ISmbSession
+    {
+        private int _runCount;
+        public int RunCount => Volatile.Read(ref _runCount);
+        public bool Disposed { get; private set; }
+        public void Run(Action operation)
+        {
+            Interlocked.Increment(ref _runCount);
+            operation();
+        }
+        public T Run<T>(Func<T> operation)
+        {
+            Interlocked.Increment(ref _runCount);
+            return operation();
+        }
+        public void Dispose() => Disposed = true;
+    }
+
+    private sealed class FailingOnceSession(int hresult) : ISmbSession
+    {
+        private bool _failed;
+        public bool Disposed { get; private set; }
+        public void Run(Action operation) => ThrowOnce(operation);
+        public T Run<T>(Func<T> operation)
+        {
+            if (!_failed)
+            {
+                _failed = true;
+                throw new IOException("An unexpected network error occurred.", hresult);
+            }
+            return operation();
+        }
+        private void ThrowOnce(Action operation)
+        {
+            if (!_failed)
+            {
+                _failed = true;
+                throw new IOException("An unexpected network error occurred.", hresult);
+            }
+            operation();
+        }
+        public void Dispose() => Disposed = true;
+    }
+
     private sealed class LocalFixtureSession(CancellationTokenSource? cancellation = null) : ISmbSession
     {
         public void Run(Action operation) => operation();

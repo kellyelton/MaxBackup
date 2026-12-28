@@ -27,6 +27,12 @@ namespace MaxBackup.ServiceApp
 
         public string? SmbCredentialId { get; set; }
 
+        /// <summary>
+        /// Optional fixed concurrency cap for this job. When null (default), MaxBackup uses
+        /// adaptive concurrency to tune itself to the active source and destination hardware.
+        /// </summary>
+        public int? MaxConcurrency { get; set; }
+
         public IReadOnlyDictionary<string, object> GetScope() {
             return new Dictionary<string, object> {
                 ["Name"] = Name,
