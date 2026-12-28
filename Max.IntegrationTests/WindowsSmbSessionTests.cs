@@ -26,6 +26,28 @@ public sealed class WindowsSmbSessionTests
         Assert.Equal(original, CurrentLogonId());
     }
 
+    [Fact]
+    public async Task SingleNetworkTokenSupportsConcurrentRunImpersonatedCalls()
+    {
+        var original = CurrentLogonId();
+        using var token = WindowsSmbSession.CreateNetworkToken(@"FIXTURE\parallel", "fixture password");
+
+        var observed = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            var impersonated = WindowsIdentity.RunImpersonated(token, () =>
+            {
+                Thread.Sleep(15);
+                return CurrentLogonId();
+            });
+            Assert.Equal(original, CurrentLogonId());
+            return impersonated;
+        })));
+
+        Assert.All(observed, id => Assert.NotEqual(original, id));
+        Assert.Single(observed.Distinct());
+        Assert.Equal(original, CurrentLogonId());
+    }
+
     private static long CurrentLogonId()
     {
         using var identity = WindowsIdentity.GetCurrent();

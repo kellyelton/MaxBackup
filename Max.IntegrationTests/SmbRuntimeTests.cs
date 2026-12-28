@@ -244,6 +244,165 @@ public sealed class SmbRuntimeTests : IAsyncLifetime
         Assert.Equal(expected, BackupExecutor.IsSmbConnectionError(ex));
     }
 
+    [Fact]
+    public void BackupFilesCopiesAndSkipsInParallelWithAccurateCounters()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("par-src");
+        var destDir = _fixture.CreateDestinationDirectory("par-dst");
+        var nestedSrc = Directory.CreateDirectory(Path.Combine(sourceDir, "nested", "shared")).FullName;
+        var nestedDst = Path.Combine(destDir, "nested", "shared");
+        var mtime = new DateTime(2026, 4, 1, 12, 0, 0, DateTimeKind.Utc);
+        var sources = new List<string>();
+
+        for (var i = 0; i < 32; i++)
+        {
+            var src = Path.Combine(nestedSrc, $"file-{i:D2}.txt");
+            var content = $"payload-{i:D2}";
+            File.WriteAllText(src, content);
+            File.SetLastWriteTimeUtc(src, mtime);
+            sources.Add(src);
+
+            if (i < 16)
+            {
+                Directory.CreateDirectory(nestedDst);
+                var dst = Path.Combine(nestedDst, $"file-{i:D2}.txt");
+                File.WriteAllText(dst, content);
+                File.SetLastWriteTimeUtc(dst, mtime);
+            }
+        }
+
+        // Test SMB path with 8-way parallelism and shared nested parent directory.
+        var logger = new RecordingLogger();
+        using var session = new CountingSession();
+        BackupExecutor.BackupFiles(
+            [.. sources], sourceDir, destDir, logger, CancellationToken.None, session,
+            maxDegreeOfParallelism: BackupExecutor.DefaultMaxDegreeOfParallelism);
+
+        Assert.All(Enumerable.Range(0, 32), i =>
+            Assert.Equal($"payload-{i:D2}", File.ReadAllText(Path.Combine(nestedDst, $"file-{i:D2}.txt"))));
+        Assert.Contains(logger.Messages, m => m.StartsWith("Backed up 16/32 ", StringComparison.Ordinal));
+        Assert.Contains(logger.Messages, m => m.StartsWith("Skipped 16/32 ", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("error", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void BackupFilesCreatesSharedNewDirectoryConcurrentlyOnLocalPath()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("par-local-src");
+        var destDir = _fixture.CreateDestinationDirectory("par-local-dst");
+        var nestedSrc = Directory.CreateDirectory(Path.Combine(sourceDir, "brand-new", "folder")).FullName;
+        var nestedDst = Path.Combine(destDir, "brand-new", "folder");
+        var sources = Enumerable.Range(0, 24).Select(i =>
+        {
+            var src = Path.Combine(nestedSrc, $"item-{i:D2}.txt");
+            File.WriteAllText(src, $"local-{i:D2}");
+            return src;
+        }).ToArray();
+
+        var logger = new RecordingLogger();
+        BackupExecutor.BackupFiles(
+            sources, sourceDir, destDir, logger, CancellationToken.None, session: null,
+            maxDegreeOfParallelism: BackupExecutor.DefaultMaxDegreeOfParallelism);
+
+        Assert.All(Enumerable.Range(0, 24), i =>
+            Assert.Equal($"local-{i:D2}", File.ReadAllText(Path.Combine(nestedDst, $"item-{i:D2}.txt"))));
+        Assert.Contains(logger.Messages, m => m.StartsWith("Backed up 24/24 ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SmbSessionLeaseDeduplicatesConcurrentReconnectsAndDefersDisposal()
+    {
+        var initial = new CountingSession();
+        var replacement = new CountingSession();
+        var reconnectCount = 0;
+        var clearCount = 0;
+
+        using var lease = new BackupExecutor.SmbSessionLease(initial, () =>
+        {
+            Interlocked.Increment(ref reconnectCount);
+            Thread.Sleep(25);
+            return replacement;
+        });
+
+        using var inFlight = lease.Acquire();
+        Assert.Equal(0, inFlight.GenerationId);
+
+        using var barrier = new Barrier(8);
+        var tasks = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            barrier.SignalAndWait();
+            using var next = lease.Reconnect(0, () => Interlocked.Increment(ref clearCount));
+            Assert.Equal(1, next.GenerationId);
+            Assert.Same(replacement, next.Session);
+        })).ToArray();
+
+        await Task.WhenAll(tasks);
+
+        Assert.Equal(1, reconnectCount);
+        Assert.Equal(1, clearCount);
+        Assert.False(initial.Disposed); // still held by inFlight
+
+        inFlight.Dispose();
+        Assert.True(initial.Disposed);
+        Assert.False(replacement.Disposed);
+    }
+
+    [Fact]
+    public void BackupFilesDeduplicatesConcurrentSmbReconnects()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("par-reconnect-src");
+        var destDir = _fixture.CreateDestinationDirectory("par-reconnect-dst");
+        var sources = Enumerable.Range(0, 16).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"r-{i:D2}.txt");
+            File.WriteAllText(src, $"reconnected-{i:D2}");
+            return src;
+        }).ToArray();
+
+        var firstSession = new AlwaysFailingSession(unchecked((int)0x8007003B)); // ERROR_UNEXP_NET_ERR
+        var secondSession = new CountingSession();
+        var reconnectCount = 0;
+
+        BackupExecutor.BackupFiles(
+            sources, sourceDir, destDir, null, CancellationToken.None, firstSession,
+            () =>
+            {
+                Interlocked.Increment(ref reconnectCount);
+                Thread.Sleep(25);
+                return secondSession;
+            },
+            maxDegreeOfParallelism: 8);
+
+        Assert.Equal(1, reconnectCount);
+        Assert.True(firstSession.Disposed);
+        Assert.True(secondSession.Disposed);
+        Assert.All(Enumerable.Range(0, 16), i =>
+            Assert.Equal($"reconnected-{i:D2}", File.ReadAllText(Path.Combine(destDir, $"r-{i:D2}.txt"))));
+    }
+
+    private sealed class AlwaysFailingSession(int hresult) : ISmbSession
+    {
+        public bool Disposed { get; private set; }
+        public void Run(Action operation) => throw new IOException("An unexpected network error occurred.", hresult);
+        public T Run<T>(Func<T> operation) => throw new IOException("An unexpected network error occurred.", hresult);
+        public void Dispose() => Disposed = true;
+    }
+
+    private sealed class RecordingLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _messages = new();
+        public IReadOnlyCollection<string> Messages => _messages.ToArray();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(
+            Microsoft.Extensions.Logging.LogLevel logLevel,
+            Microsoft.Extensions.Logging.EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            _messages.Enqueue(formatter(state, exception));
+    }
+
     private sealed class CountingSession : ISmbSession
     {
         public int RunCount { get; private set; }
