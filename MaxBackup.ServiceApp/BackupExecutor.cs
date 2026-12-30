@@ -365,19 +365,91 @@ public static class BackupExecutor
             session.Run(operation);
     }
 
+    internal static bool IsTransientSmbWin32Error(int errorCode) =>
+        errorCode is 53 or 58 or 59 or 64 or 67 or 121 or 1222 or 1231 or 1236;
+
     internal static bool IsSmbConnectionError(IOException ex) =>
         (ex.HResult & unchecked((int)0xFFFF0000)) == unchecked((int)0x80070000) &&
-        (ex.HResult & 0xFFFF) is 53 or 58 or 59 or 64 or 67 or 121 or 1222 or 1231 or 1236;
+        IsTransientSmbWin32Error(ex.HResult & 0xFFFF);
+
+    internal static bool IsTransientReconnectError(Exception ex) =>
+        (ex is IOException ioEx && IsSmbConnectionError(ioEx)) ||
+        (ex is SmbCredentialException smbEx && smbEx.WindowsErrorCode is { } code && IsTransientSmbWin32Error(code));
 
     internal const int DefaultMaxDegreeOfParallelism = 8;
+    internal const long DefaultSessionRecycleFileCount = 100_000;
+    internal static readonly TimeSpan DefaultSessionRecycleInterval = TimeSpan.FromMinutes(60);
+    internal static readonly TimeSpan DefaultRecycleRetryCooldown = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan DefaultConcurrencyInfoLogInterval = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan[] DefaultReconnectRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(250),
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(2),
+        TimeSpan.FromSeconds(2)
+    ];
 
-    internal sealed class SmbSessionLease(ISmbSession initial, Func<ISmbSession>? reconnect) : IDisposable
+    internal sealed class SmbSessionLease : IDisposable
     {
         private readonly object _lock = new();
-        private Generation _current = new(initial, 0);
+        private readonly Func<ISmbSession>? _reconnect;
+        private readonly long _recycleAfterFiles;
+        private readonly TimeSpan _recycleAfterInterval;
+        private readonly TimeSpan _recycleRetryCooldown;
+        private readonly IReadOnlyList<TimeSpan> _reconnectRetryDelays;
+        private readonly Func<TimeSpan> _elapsed;
+        private readonly Action<TimeSpan, CancellationToken> _delay;
+
+        private Generation _current;
+        private long _generationStartedAtTicks;
+        private long _generationProcessedFiles;
+        private long _nextRecycleRetryAtTicks;
+        private int _recycling;
         private bool _disposed;
 
-        public bool CanReconnect => reconnect != null;
+        public SmbSessionLease(
+            ISmbSession initial,
+            Func<ISmbSession>? reconnect,
+            long? recycleAfterFiles = null,
+            TimeSpan? recycleAfterInterval = null,
+            IReadOnlyList<TimeSpan>? reconnectRetryDelays = null,
+            TimeSpan? recycleRetryCooldown = null,
+            Func<TimeSpan>? clock = null,
+            Action<TimeSpan, CancellationToken>? delay = null)
+        {
+            _reconnect = reconnect;
+            _recycleAfterFiles = Math.Max(1, recycleAfterFiles ?? DefaultSessionRecycleFileCount);
+            _recycleAfterInterval = recycleAfterInterval ?? DefaultSessionRecycleInterval;
+            _recycleRetryCooldown = recycleRetryCooldown ?? DefaultRecycleRetryCooldown;
+            _reconnectRetryDelays = reconnectRetryDelays ?? DefaultReconnectRetryDelays;
+
+            if (clock != null)
+            {
+                _elapsed = clock;
+            }
+            else
+            {
+                var stopwatch = Stopwatch.StartNew();
+                _elapsed = () => stopwatch.Elapsed;
+            }
+
+            _delay = delay ?? DefaultDelay;
+            _current = new Generation(initial, 0);
+            _generationStartedAtTicks = _elapsed().Ticks;
+            _nextRecycleRetryAtTicks = long.MinValue;
+        }
+
+        public bool CanReconnect => _reconnect != null;
+
+        public long CurrentGenerationId
+        {
+            get
+            {
+                lock (_lock)
+                    return _current.Id;
+            }
+        }
 
         public LeaseHandle Acquire()
         {
@@ -389,9 +461,9 @@ public static class BackupExecutor
             }
         }
 
-        public LeaseHandle Reconnect(long failedGeneration, Action? onReconnected = null)
+        public LeaseHandle Reconnect(long failedGeneration, Action? onReconnected = null, CancellationToken cancellationToken = default)
         {
-            if (reconnect == null)
+            if (_reconnect == null)
                 throw new InvalidOperationException("Reconnect is not configured for this session.");
 
             Generation oldToRelease;
@@ -405,9 +477,13 @@ public static class BackupExecutor
                     return new LeaseHandle(_current);
                 }
 
-                var next = new Generation(reconnect(), failedGeneration + 1);
+                var nextSession = ConnectWithRetry(cancellationToken);
+                var next = new Generation(nextSession, failedGeneration + 1);
                 oldToRelease = _current;
                 _current = next;
+                Interlocked.Exchange(ref _generationProcessedFiles, 0);
+                Volatile.Write(ref _generationStartedAtTicks, _elapsed().Ticks);
+                Volatile.Write(ref _nextRecycleRetryAtTicks, long.MinValue);
                 onReconnected?.Invoke();
                 next.AddRef();
                 result = new LeaseHandle(next);
@@ -415,6 +491,133 @@ public static class BackupExecutor
 
             oldToRelease.Release();
             return result;
+        }
+
+        public bool RecordFileProcessed(
+            Action<long, long, long, TimeSpan>? onRecycled = null,
+            Action<Exception>? onRecycleFailed = null)
+        {
+            if (_reconnect == null)
+                return false;
+
+            var processed = Interlocked.Increment(ref _generationProcessedFiles);
+            if (Volatile.Read(ref _recycling) != 0)
+                return false;
+
+            var nowTicks = _elapsed().Ticks;
+            if (nowTicks < Volatile.Read(ref _nextRecycleRetryAtTicks))
+                return false;
+
+            var age = TimeSpan.FromTicks(Math.Max(0, nowTicks - Volatile.Read(ref _generationStartedAtTicks)));
+            if (processed < _recycleAfterFiles && age < _recycleAfterInterval)
+                return false;
+
+            long candidateGenId;
+            long processedSnapshot;
+            TimeSpan ageSnapshot;
+            lock (_lock)
+            {
+                if (_disposed || _recycling != 0)
+                    return false;
+
+                nowTicks = _elapsed().Ticks;
+                if (nowTicks < _nextRecycleRetryAtTicks)
+                    return false;
+
+                processedSnapshot = Interlocked.Read(ref _generationProcessedFiles);
+                ageSnapshot = TimeSpan.FromTicks(Math.Max(0, nowTicks - _generationStartedAtTicks));
+                if (processedSnapshot < _recycleAfterFiles && ageSnapshot < _recycleAfterInterval)
+                    return false;
+
+                candidateGenId = _current.Id;
+                _recycling = 1;
+            }
+
+            ISmbSession nextSession;
+            try
+            {
+                nextSession = _reconnect();
+            }
+            catch (Exception ex)
+            {
+                lock (_lock)
+                {
+                    Volatile.Write(ref _nextRecycleRetryAtTicks, _elapsed().Ticks + _recycleRetryCooldown.Ticks);
+                    Volatile.Write(ref _recycling, 0);
+                }
+
+                onRecycleFailed?.Invoke(ex);
+                return false;
+            }
+
+            Generation? oldToRelease = null;
+            long newGenId = 0;
+            var installed = false;
+            lock (_lock)
+            {
+                if (!_disposed && _current.Id == candidateGenId)
+                {
+                    newGenId = candidateGenId + 1;
+                    oldToRelease = _current;
+                    _current = new Generation(nextSession, newGenId);
+                    Interlocked.Exchange(ref _generationProcessedFiles, 0);
+                    Volatile.Write(ref _generationStartedAtTicks, _elapsed().Ticks);
+                    Volatile.Write(ref _nextRecycleRetryAtTicks, long.MinValue);
+                    installed = true;
+                }
+
+                Volatile.Write(ref _recycling, 0);
+            }
+
+            if (installed)
+            {
+                oldToRelease!.Release();
+                onRecycled?.Invoke(candidateGenId, newGenId, processedSnapshot, ageSnapshot);
+                return true;
+            }
+
+            try
+            {
+                nextSession.Dispose();
+            }
+            catch
+            {
+                // Best-effort cleanup of a redundant session created during a concurrent reconnect or dispose.
+            }
+
+            return false;
+        }
+
+        private ISmbSession ConnectWithRetry(CancellationToken cancellationToken)
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    return _reconnect!();
+                }
+                catch (Exception ex) when (attempt < _reconnectRetryDelays.Count && IsTransientReconnectError(ex))
+                {
+                    _delay(_reconnectRetryDelays[attempt], cancellationToken);
+                }
+            }
+        }
+
+        private static void DefaultDelay(TimeSpan duration, CancellationToken cancellationToken)
+        {
+            if (duration <= TimeSpan.Zero)
+                return;
+
+            if (cancellationToken.CanBeCanceled)
+            {
+                if (cancellationToken.WaitHandle.WaitOne(duration))
+                    cancellationToken.ThrowIfCancellationRequested();
+            }
+            else
+            {
+                Thread.Sleep(duration);
+            }
         }
 
         public void Dispose()
@@ -612,7 +815,7 @@ public static class BackupExecutor
         BackupFiles(sources, sourceRoot, destinationRoot, logger, stoppingToken, lease, maxDegreeOfParallelism);
     }
 
-    private static void BackupFiles(
+    internal static void BackupFiles(
         string[] sources,
         string sourceRoot,
         string destinationRoot,
@@ -634,11 +837,30 @@ public static class BackupExecutor
         }
         else
         {
+            var lastInfoLogTicks = DateTime.UtcNow.Ticks;
             adaptiveLimiter = new AdaptiveConcurrencyLimiter(
                 onLimitChanged: (oldLimit, newLimit, reason) =>
-                    logger?.LogInformation(
-                        "Adjusted backup concurrency from {OldLimit} to {NewLimit} ({Reason})",
-                        oldLimit, newLimit, reason));
+                {
+                    var isSignificant = Math.Abs(newLimit - oldLimit) >= 2 ||
+                        reason.Contains("transient error", StringComparison.OrdinalIgnoreCase);
+                    var nowTicks = DateTime.UtcNow.Ticks;
+                    var previousLogTicks = Volatile.Read(ref lastInfoLogTicks);
+                    var infoIntervalElapsed = nowTicks - previousLogTicks >= DefaultConcurrencyInfoLogInterval.Ticks;
+
+                    if (isSignificant || infoIntervalElapsed)
+                    {
+                        Volatile.Write(ref lastInfoLogTicks, nowTicks);
+                        logger?.LogInformation(
+                            "Adjusted backup concurrency from {OldLimit} to {NewLimit} ({Reason})",
+                            oldLimit, newLimit, reason);
+                    }
+                    else
+                    {
+                        logger?.LogDebug(
+                            "Adjusted backup concurrency from {OldLimit} to {NewLimit} ({Reason})",
+                            oldLimit, newLimit, reason);
+                    }
+                });
             parallelDegree = adaptiveLimiter.MaxLimit;
             logger?.LogInformation(
                 "Using adaptive backup concurrency (initial {Initial}, range {Min}-{Max})",
@@ -727,7 +949,7 @@ public static class BackupExecutor
                             reconnectedForFile = true;
                             adaptiveLimiter?.RecordTransientError();
                             logger?.LogWarning(ex, "SMB connection error checking destination {destination}; reconnecting and retrying once.", destination);
-                            using var reconnected = sessionLease.Reconnect(generationId, () => verifiedDirectories.Clear());
+                            using var reconnected = sessionLease.Reconnect(generationId, () => verifiedDirectories.Clear(), stoppingToken);
                             continue;
                         }
                         catch (Exception ex)
@@ -809,7 +1031,7 @@ public static class BackupExecutor
                             reconnectedForFile = true;
                             adaptiveLimiter?.RecordTransientError();
                             logger?.LogWarning(ex, "SMB connection error backing up {file}; reconnecting and retrying once.", source);
-                            using var reconnected = sessionLease.Reconnect(generationId, () => verifiedDirectories.Clear());
+                            using var reconnected = sessionLease.Reconnect(generationId, () => verifiedDirectories.Clear(), stoppingToken);
                             continue;
                         }
                         catch (IOException ex) when (ex.HResult == -2147024864)
@@ -872,6 +1094,16 @@ public static class BackupExecutor
                 {
                     if (!countAsCompleted)
                         concurrencySlot?.SuppressCompletion();
+
+                    sessionLease?.RecordFileProcessed(
+                        onRecycled: (oldGen, newGen, processedFiles, age) =>
+                            logger?.LogInformation(
+                                "Recycled SMB session from generation {OldGen} to {NewGen} after {ProcessedFiles} files and {Age:g}.",
+                                oldGen, newGen, processedFiles, age),
+                        onRecycleFailed: ex =>
+                            logger?.LogWarning(
+                                ex,
+                                "Proactive SMB session recycle failed; continuing on existing session and backing off."));
                 }
             });
         }

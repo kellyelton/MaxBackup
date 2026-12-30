@@ -10,9 +10,11 @@ internal sealed class AdaptiveConcurrencyLimiter
 {
     public static int DefaultMax => Math.Clamp(Environment.ProcessorCount * 2, 8, 16);
     public static int DefaultInitial => Math.Min(4, DefaultMax);
-    public static readonly TimeSpan DefaultWindowDuration = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan DefaultWindowDuration = TimeSpan.FromSeconds(15);
     public const int DefaultMinSamplesPerWindow = 32;
     public const int DefaultErrorCooldownWindows = 2;
+    public const int DefaultSettleWindows = 2;
+    public const int DefaultSettledHoldWindows = 8;
 
     private readonly object _gate = new();
     private readonly int _min;
@@ -20,6 +22,8 @@ internal sealed class AdaptiveConcurrencyLimiter
     private readonly TimeSpan _windowDuration;
     private readonly int _minSamplesPerWindow;
     private readonly int _errorCooldownWindows;
+    private readonly int _settleWindows;
+    private readonly int _settledHoldWindows;
     private readonly Func<TimeSpan> _elapsed;
     private readonly Action<int, int, string>? _onLimitChanged;
 
@@ -33,6 +37,10 @@ internal sealed class AdaptiveConcurrencyLimiter
     private double _bestThroughput;
     private int _bestLimit;
     private int _cooldownWindowsRemaining;
+    private int _consecutiveFlatWindows;
+    private bool _settled;
+    private bool _hasSettledBefore;
+    private int _settledHoldRemaining;
 
     public AdaptiveConcurrencyLimiter(
         int? min = null,
@@ -42,7 +50,9 @@ internal sealed class AdaptiveConcurrencyLimiter
         int? minSamplesPerWindow = null,
         int? errorCooldownWindows = null,
         Func<TimeSpan>? clock = null,
-        Action<int, int, string>? onLimitChanged = null)
+        Action<int, int, string>? onLimitChanged = null,
+        int? settleWindows = null,
+        int? settledHoldWindows = null)
     {
         _min = Math.Max(1, min ?? 1);
         _max = Math.Max(_min, max ?? DefaultMax);
@@ -51,6 +61,8 @@ internal sealed class AdaptiveConcurrencyLimiter
         _windowDuration = windowDuration ?? DefaultWindowDuration;
         _minSamplesPerWindow = Math.Max(1, minSamplesPerWindow ?? DefaultMinSamplesPerWindow);
         _errorCooldownWindows = Math.Max(0, errorCooldownWindows ?? DefaultErrorCooldownWindows);
+        _settleWindows = Math.Max(1, settleWindows ?? DefaultSettleWindows);
+        _settledHoldWindows = Math.Max(1, settledHoldWindows ?? DefaultSettledHoldWindows);
 
         if (clock != null)
         {
@@ -68,6 +80,15 @@ internal sealed class AdaptiveConcurrencyLimiter
 
     public int MinLimit => _min;
     public int MaxLimit => _max;
+
+    public bool IsSettled
+    {
+        get
+        {
+            lock (_gate)
+                return _settled;
+        }
+    }
 
     public int CurrentLimit
     {
@@ -127,6 +148,10 @@ internal sealed class AdaptiveConcurrencyLimiter
             _previousLatencyMs = 0;
             _bestThroughput = 0;
             _bestLimit = newLimit;
+            _consecutiveFlatWindows = 0;
+            _settled = false;
+            _hasSettledBefore = false;
+            _settledHoldRemaining = 0;
             _windowCompleted = 0;
             _windowLatencyMs = 0;
             _windowStart = _elapsed();
@@ -153,7 +178,7 @@ internal sealed class AdaptiveConcurrencyLimiter
 
             var now = _elapsed();
             var windowElapsed = now - _windowStart;
-            if (windowElapsed < _windowDuration && _windowCompleted < _minSamplesPerWindow)
+            if (windowElapsed < _windowDuration)
                 return;
 
             var seconds = Math.Max(windowElapsed.TotalSeconds, 0.001);
@@ -188,16 +213,69 @@ internal sealed class AdaptiveConcurrencyLimiter
                     reason = $"initial probe ({throughput:0.0} files/sec)";
                 }
             }
+            else if (_settled)
+            {
+                var significantRegression = throughput < _bestThroughput * 0.80;
+                var latencySpike = _previousLatencyMs > 0 &&
+                    meanLatencyMs > _previousLatencyMs * 2.0 &&
+                    throughput < _previousThroughput * 1.05;
+                var significantImprovement = throughput >= _bestThroughput * 1.15;
+
+                if (significantRegression || latencySpike)
+                {
+                    _settled = false;
+                    _settledHoldRemaining = 0;
+                    _consecutiveFlatWindows = 0;
+                    newLimit = oldLimit > _bestLimit
+                        ? Math.Max(_min, Math.Max(_bestLimit, oldLimit - 1))
+                        : Math.Max(_min, oldLimit - 1);
+                    reason = latencySpike
+                        ? $"latency spike ({_previousLatencyMs:0.0} -> {meanLatencyMs:0.0} ms, {throughput:0.0} files/sec)"
+                        : $"throughput regressed ({_bestThroughput:0.0} -> {throughput:0.0} files/sec)";
+                }
+                else if (significantImprovement)
+                {
+                    _settled = false;
+                    _settledHoldRemaining = 0;
+                    _consecutiveFlatWindows = 0;
+                    _bestThroughput = throughput;
+                    _bestLimit = oldLimit;
+                    if (oldLimit < _max)
+                    {
+                        newLimit = Math.Min(_max, oldLimit + 1);
+                        reason = $"throughput improved ({_previousThroughput:0.0} -> {throughput:0.0} files/sec)";
+                    }
+                }
+                else if (_settledHoldRemaining > 0)
+                {
+                    _settledHoldRemaining--;
+                }
+                else if (oldLimit < _max)
+                {
+                    _settled = false;
+                    _consecutiveFlatWindows = 0;
+                    newLimit = Math.Min(_max, oldLimit + 1);
+                    reason = $"steady-state probe ({throughput:0.0} files/sec)";
+                }
+                else
+                {
+                    _settledHoldRemaining = _settledHoldWindows;
+                }
+
+                _previousThroughput = throughput;
+                _previousLatencyMs = meanLatencyMs;
+            }
             else
             {
-                var improved = throughput >= _previousThroughput * 1.10 || throughput >= _bestThroughput * 1.05;
-                var regressed = throughput < _previousThroughput * 0.90;
+                var improved = throughput >= _previousThroughput * 1.12 || throughput >= _bestThroughput * 1.08;
+                var regressed = throughput < _previousThroughput * 0.85;
                 var latencySpike = _previousLatencyMs > 0 &&
                     meanLatencyMs > _previousLatencyMs * 2.0 &&
                     throughput < _previousThroughput * 1.05;
 
                 if (improved)
                 {
+                    _consecutiveFlatWindows = 0;
                     if (throughput >= _bestThroughput)
                     {
                         _bestThroughput = throughput;
@@ -206,12 +284,14 @@ internal sealed class AdaptiveConcurrencyLimiter
 
                     if (oldLimit < _max)
                     {
-                        newLimit = Math.Min(_max, oldLimit + 2);
+                        var step = _hasSettledBefore ? 1 : 2;
+                        newLimit = Math.Min(_max, oldLimit + step);
                         reason = $"throughput improved ({_previousThroughput:0.0} -> {throughput:0.0} files/sec)";
                     }
                 }
                 else if (regressed || latencySpike)
                 {
+                    _consecutiveFlatWindows = 0;
                     newLimit = oldLimit > _bestLimit
                         ? Math.Max(_min, Math.Max(_bestLimit, oldLimit - 1))
                         : Math.Max(_min, oldLimit - 1);
@@ -219,10 +299,25 @@ internal sealed class AdaptiveConcurrencyLimiter
                         ? $"latency spike ({_previousLatencyMs:0.0} -> {meanLatencyMs:0.0} ms, {throughput:0.0} files/sec)"
                         : $"throughput regressed ({_previousThroughput:0.0} -> {throughput:0.0} files/sec)";
                 }
-                else if (oldLimit > _bestLimit)
+                else
                 {
-                    newLimit = Math.Max(_min, oldLimit - 1);
-                    reason = $"settling to best limit ({throughput:0.0} files/sec)";
+                    _consecutiveFlatWindows++;
+                    if (oldLimit > _bestLimit)
+                    {
+                        if (_consecutiveFlatWindows >= _settleWindows)
+                        {
+                            _consecutiveFlatWindows = 0;
+                            newLimit = Math.Max(_min, oldLimit - 1);
+                            reason = $"settling to best limit ({throughput:0.0} files/sec)";
+                        }
+                    }
+                    else if (_consecutiveFlatWindows >= _settleWindows)
+                    {
+                        _settled = true;
+                        _hasSettledBefore = true;
+                        _settledHoldRemaining = _settledHoldWindows;
+                        _consecutiveFlatWindows = 0;
+                    }
                 }
 
                 _previousThroughput = throughput;
