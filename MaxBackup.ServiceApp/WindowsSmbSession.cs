@@ -39,7 +39,7 @@ internal sealed class WindowsSmbSession : ISmbSession
             });
 
             if (error != 0)
-                throw new SmbCredentialException(ConnectionError(error));
+                throw new SmbCredentialException(ConnectionError(error), error);
 
             return new WindowsSmbSession(token, share);
         }

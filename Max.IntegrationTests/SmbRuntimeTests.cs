@@ -442,6 +442,234 @@ public sealed class SmbRuntimeTests : IAsyncLifetime
             Assert.Equal($"auto-{i}", File.ReadAllText(Path.Combine(destDir, $"a-{i}.txt"))));
     }
 
+    [Fact]
+    public void SmbSessionLeaseRecyclesAfterFileCountAndDrainsInFlightBeforeDisposing()
+    {
+        var initial = new CountingSession();
+        var replacement = new CountingSession();
+        var recycledEvents = new List<(long OldGen, long NewGen, long Files, TimeSpan Age)>();
+        var now = TimeSpan.Zero;
+
+        using var lease = new BackupExecutor.SmbSessionLease(
+            initial,
+            () => replacement,
+            recycleAfterFiles: 3,
+            recycleAfterInterval: TimeSpan.FromHours(1),
+            clock: () => now);
+
+        using var inFlight = lease.Acquire();
+        Assert.Equal(0, inFlight.GenerationId);
+
+        Assert.False(lease.RecordFileProcessed((o, n, f, a) => recycledEvents.Add((o, n, f, a))));
+        Assert.False(lease.RecordFileProcessed((o, n, f, a) => recycledEvents.Add((o, n, f, a))));
+        Assert.True(lease.RecordFileProcessed((o, n, f, a) => recycledEvents.Add((o, n, f, a))));
+
+        Assert.Equal(1, lease.CurrentGenerationId);
+        Assert.Single(recycledEvents);
+        Assert.Equal((0L, 1L, 3L), (recycledEvents[0].OldGen, recycledEvents[0].NewGen, recycledEvents[0].Files));
+        Assert.False(initial.Disposed); // still held by inFlight
+
+        using var nextHandle = lease.Acquire();
+        Assert.Equal(1, nextHandle.GenerationId);
+        Assert.Same(replacement, nextHandle.Session);
+
+        inFlight.Dispose();
+        Assert.True(initial.Disposed);
+        Assert.False(replacement.Disposed);
+    }
+
+    [Fact]
+    public void SmbSessionLeaseRecyclesAfterElapsedInterval()
+    {
+        var sessions = new Queue<CountingSession>([new CountingSession(), new CountingSession()]);
+        var initial = sessions.Dequeue();
+        var now = TimeSpan.Zero;
+        var recycled = false;
+
+        using var lease = new BackupExecutor.SmbSessionLease(
+            initial,
+            () => sessions.Dequeue(),
+            recycleAfterFiles: 100_000,
+            recycleAfterInterval: TimeSpan.FromMinutes(60),
+            clock: () => now);
+
+        Assert.False(lease.RecordFileProcessed());
+        now = TimeSpan.FromMinutes(59);
+        Assert.False(lease.RecordFileProcessed());
+        now = TimeSpan.FromMinutes(60);
+        Assert.True(lease.RecordFileProcessed((_, _, _, _) => recycled = true));
+
+        Assert.True(recycled);
+        Assert.Equal(1, lease.CurrentGenerationId);
+        Assert.True(initial.Disposed);
+    }
+
+    [Fact]
+    public void SmbSessionLeaseHandlesProactiveRecycleFailureWithBackoff()
+    {
+        var initial = new CountingSession();
+        var replacement = new CountingSession();
+        var attempts = 0;
+        var failures = new List<Exception>();
+        var now = TimeSpan.Zero;
+
+        using var lease = new BackupExecutor.SmbSessionLease(
+            initial,
+            () =>
+            {
+                attempts++;
+                if (attempts == 1)
+                    throw new SmbCredentialException("SMB server unreachable.", 53);
+                return replacement;
+            },
+            recycleAfterFiles: 1,
+            recycleAfterInterval: TimeSpan.FromHours(1),
+            recycleRetryCooldown: TimeSpan.FromMinutes(5),
+            clock: () => now);
+
+        // First attempt fails gracefully and keeps using generation 0.
+        Assert.False(lease.RecordFileProcessed(onRecycleFailed: failures.Add));
+        Assert.Single(failures);
+        Assert.Equal(1, attempts);
+        Assert.Equal(0, lease.CurrentGenerationId);
+        Assert.False(initial.Disposed);
+
+        // During cooldown window, does not retry.
+        now = TimeSpan.FromMinutes(4);
+        Assert.False(lease.RecordFileProcessed(onRecycleFailed: failures.Add));
+        Assert.Equal(1, attempts);
+
+        // After cooldown expires, retries and succeeds.
+        now = TimeSpan.FromMinutes(5);
+        Assert.True(lease.RecordFileProcessed(onRecycleFailed: failures.Add));
+        Assert.Equal(2, attempts);
+        Assert.Equal(1, lease.CurrentGenerationId);
+        Assert.True(initial.Disposed);
+    }
+
+    [Fact]
+    public void SmbSessionLeaseReconnectRetriesTransientErrorsWithBackoff()
+    {
+        var initial = new CountingSession();
+        var replacement = new CountingSession();
+        var attempts = 0;
+        var recordedDelays = new List<TimeSpan>();
+        TimeSpan[] delays = [TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(30)];
+
+        using var lease = new BackupExecutor.SmbSessionLease(
+            initial,
+            () =>
+            {
+                attempts++;
+                if (attempts <= 2)
+                    throw new SmbCredentialException("The SMB server or share is unreachable.", 64);
+                return replacement;
+            },
+            reconnectRetryDelays: delays,
+            delay: (d, _) => recordedDelays.Add(d));
+
+        using var reconnected = lease.Reconnect(0);
+        Assert.Equal(3, attempts);
+        Assert.Equal([TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(20)], recordedDelays);
+        Assert.Equal(1, reconnected.GenerationId);
+        Assert.Same(replacement, reconnected.Session);
+        Assert.True(initial.Disposed);
+    }
+
+    [Fact]
+    public void SmbSessionLeaseReconnectFailsFastOnAuthError()
+    {
+        var initial = new CountingSession();
+        var attempts = 0;
+        var recordedDelays = new List<TimeSpan>();
+
+        using var lease = new BackupExecutor.SmbSessionLease(
+            initial,
+            () =>
+            {
+                attempts++;
+                throw new SmbCredentialException("Rejected password.", 1326);
+            },
+            reconnectRetryDelays: [TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(20)],
+            delay: (d, _) => recordedDelays.Add(d));
+
+        Assert.Throws<SmbCredentialException>(() => lease.Reconnect(0));
+        Assert.Equal(1, attempts);
+        Assert.Empty(recordedDelays);
+        Assert.Equal(0, lease.CurrentGenerationId);
+        Assert.False(initial.Disposed);
+    }
+
+    [Fact]
+    public void SmbSessionLeaseReconnectHonorsCancellationDuringBackoff()
+    {
+        var initial = new CountingSession();
+        using var cts = new CancellationTokenSource();
+
+        using var lease = new BackupExecutor.SmbSessionLease(
+            initial,
+            () => throw new SmbCredentialException("Unreachable.", 53),
+            reconnectRetryDelays: [TimeSpan.FromSeconds(30)],
+            delay: (_, token) =>
+            {
+                cts.Cancel();
+                token.ThrowIfCancellationRequested();
+            });
+
+        Assert.Throws<OperationCanceledException>(() => lease.Reconnect(0, cancellationToken: cts.Token));
+    }
+
+    [Fact]
+    public void BackupFilesRecyclesSmbSessionPeriodicallyWithoutAbortingPass()
+    {
+        var sourceDir = _fixture.CreateSourceDirectory("recycle-src");
+        var destDir = _fixture.CreateDestinationDirectory("recycle-dst");
+        var sources = Enumerable.Range(0, 10).Select(i =>
+        {
+            var src = Path.Combine(sourceDir, $"p-{i:D2}.txt");
+            File.WriteAllText(src, $"recycled-{i:D2}");
+            return src;
+        }).ToArray();
+
+        var createdSessions = new System.Collections.Concurrent.ConcurrentQueue<CountingSession>();
+        var initial = new CountingSession();
+        createdSessions.Enqueue(initial);
+
+        using var lease = new BackupExecutor.SmbSessionLease(
+            initial,
+            () =>
+            {
+                var next = new CountingSession();
+                createdSessions.Enqueue(next);
+                return next;
+            },
+            recycleAfterFiles: 4,
+            recycleAfterInterval: TimeSpan.FromHours(1));
+
+        var logger = new RecordingLogger();
+        BackupExecutor.BackupFiles(sources, sourceDir, destDir, logger, CancellationToken.None, lease, maxDegreeOfParallelism: 2);
+
+        Assert.True(createdSessions.Count >= 3);
+        Assert.True(lease.CurrentGenerationId >= 2);
+        Assert.Contains(logger.Messages, m => m.StartsWith("Recycled SMB session from generation ", StringComparison.Ordinal));
+        Assert.All(Enumerable.Range(0, 10), i =>
+            Assert.Equal($"recycled-{i:D2}", File.ReadAllText(Path.Combine(destDir, $"p-{i:D2}.txt"))));
+    }
+
+    [Theory]
+    [InlineData(53, true)]
+    [InlineData(64, true)]
+    [InlineData(67, true)]
+    [InlineData(1231, true)]
+    [InlineData(5, false)]
+    [InlineData(1326, false)]
+    [InlineData(1219, false)]
+    public void IsTransientReconnectErrorClassifiesSmbCredentialExceptions(int win32Error, bool expected)
+    {
+        var ex = new SmbCredentialException("fixture", win32Error);
+        Assert.Equal(expected, BackupExecutor.IsTransientReconnectError(ex));
+    }
+
     private sealed class ConcurrencyTrackingSession(int delayMs) : ISmbSession
     {
         private int _inFlight;

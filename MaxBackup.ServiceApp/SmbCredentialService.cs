@@ -263,4 +263,7 @@ internal sealed class SmbCredential(string share, string account, string passwor
     public string Password { get; } = password;
 }
 
-internal sealed class SmbCredentialException(string message) : Exception(message);
+internal sealed class SmbCredentialException(string message, int? windowsErrorCode = null) : Exception(message)
+{
+    public int? WindowsErrorCode { get; } = windowsErrorCode;
+}
